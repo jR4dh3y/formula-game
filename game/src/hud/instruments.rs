@@ -168,13 +168,17 @@ fn energy_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, lamp: E
     } else if lamp.straight_mode > 0.5 {
         hud.stroke_round(x, y, w, h, radius, edge, STRAIGHT_CYAN);
     }
+    let label = lamp.label();
+    let size = text * 0.8;
+    let fit =
+        ((w - 2. * edge - 8.) / hud.text_width(&style.bold, size, &label).max(1.)).clamp(0., 1.);
     hud.text_mid(
         &style.bold,
-        text * 0.8,
+        size * fit,
         (rect.center().x, rect.center().y),
         Align::Center,
         Color::WHITE,
-        &lamp.label(),
+        &label,
     );
 }
 

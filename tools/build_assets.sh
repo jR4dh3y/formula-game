@@ -38,9 +38,8 @@ if [[ $selection == all || $selection == cars ]]; then
     # 2026 car: optional, built when its archive is present.
     if [[ -f "$zip_dir/2026-redbull-rb22.zip" ]]; then
         extract '2026-redbull-rb22.zip'
-        "$blender" -b --disable-autoexec --factory-startup -P "$repo/tools/car/prepare_gen26.py" -- \
-            "$extracted/source/untitled.glb" "$output/cars/gen26"
-        cp "$repo/tools/car/gen26_teams.json" "$output/cars/gen26/ATTRIBUTION.json"
+        ln -s "$(realpath "$extracted/source/untitled.glb")" "$extracted/redbull.glb"
+        "$repo/tools/car/build_gen26.sh" "$extracted" "$output"
     fi
     # Drift-mode Thar from its Sketchfab GLB (CC BY 4.0, ansari_studios).
     if [[ -n ${THAR_SOURCE:-} ]]; then

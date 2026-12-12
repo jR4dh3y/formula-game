@@ -17,3 +17,16 @@ and encoded as sRGB PNGs. Bevy embeds these files into the executable, so
 packaged games need no separate download or updated external asset bundle.
 Storm uses the same dry track and tyres as Clear. The thunder is synthesized
 in the game's existing audio mixer and has no third-party audio source.
+
+## Spa reflection probe
+
+The separate spa-grid.png lighting mask derives from Ardennen-Spa Reworked
+v0.9.2 by Leandro Vergara (leillo1975), CC BY 4.0.
+https://codeberg.org/leillo1975/ardennen-spa
+https://creativecommons.org/licenses/by/4.0/
+
+Run `uv run tools/sky/bake_spa.py` after converting Spa. The offline bake
+ray casts the grid into six cube faces and shades opaque surfaces with their
+average albedo. At runtime the selected weather sky fills uncovered pixels.
+This is a static approximation of the surroundings. It does not capture
+moving cars or change position during the lap.

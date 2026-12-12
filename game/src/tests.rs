@@ -181,9 +181,9 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
     let rest = Transform::from_xyz(0., 0.6, 0.7).with_rotation(Quat::from_rotation_x(0.15));
     let entities: Vec<_> = [
         assets::RigKind::Steering,
-        assets::RigKind::Upright,
+        assets::RigKind::Upright(0),
         assets::RigKind::Drs,
-        assets::RigKind::Upright,
+        assets::RigKind::Upright(1),
     ]
     .into_iter()
     .enumerate()
@@ -213,11 +213,14 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
         .id();
     app.update();
     let chassis = app.world().get::<Transform>(body).unwrap();
+    let car = &app.world().resource::<Session>().race.entrants[0].car;
+    let upright =
+        |index| Quat::from_rotation_y(car.spec.wheel_steer(index, 0.2, car.speed()) as f32);
     for (entity, rotation) in entities.iter().zip([
         Quat::from_rotation_z(-1.2),
-        Quat::from_rotation_y(0.2),
+        upright(0),
         Quat::from_rotation_x(-0.25),
-        Quat::from_rotation_y(0.2),
+        upright(1),
     ]) {
         let transform = app.world().get::<Transform>(*entity).unwrap();
         if *entity != entities[1] && *entity != entities[3] {
@@ -263,6 +266,66 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
 }
 
 #[test]
+fn gen26_only_rotors_spin_while_all_four_uprights_follow_travel() {
+    let mut state = session();
+    let car = &mut state.race.entrants[0].car;
+    car.visual_steer = 0.24;
+    for (i, wheel) in car.wheels.iter_mut().enumerate() {
+        wheel.rotation = 1.8 + i as f64 * 0.2;
+        wheel.ground_height = 0.05 * i as f64;
+    }
+    state.poses.record(&state.race);
+    let mut app = App::new();
+    app.insert_resource(state)
+        .init_resource::<Time<Fixed>>()
+        .add_systems(Update, assets::sync_cars);
+    let pairs: Vec<_> = (0..4)
+        .map(|i| {
+            let rest = Transform::from_xyz(
+                if i % 2 == 0 { 0.775 } else { -0.775 },
+                0.3542,
+                if i < 2 { 1.7 } else { -1.7 },
+            );
+            let wheel = app
+                .world_mut()
+                .spawn((
+                    assets::WheelVisual {
+                        entrant: 0,
+                        wheel: i,
+                        rest,
+                    },
+                    rest,
+                ))
+                .id();
+            let upright = app
+                .world_mut()
+                .spawn((
+                    assets::RigPart {
+                        entrant: 0,
+                        kind: assets::RigKind::Upright(i),
+                        rest,
+                    },
+                    rest,
+                ))
+                .id();
+            (wheel, upright)
+        })
+        .collect();
+    app.update();
+    for (i, (wheel, upright)) in pairs.into_iter().enumerate() {
+        let rotor = app.world().get::<Transform>(wheel).unwrap();
+        let fixed = app.world().get::<Transform>(upright).unwrap();
+        assert_eq!(rotor.translation, fixed.translation);
+        assert!(rotor.rotation.abs_diff_eq(
+            fixed.rotation * Quat::from_rotation_x(1.8 + i as f32 * 0.2),
+            1e-5
+        ));
+        assert!((fixed.rotation * Vec3::Y).z.abs() < 1e-5);
+        assert_eq!((fixed.rotation * Vec3::Z).x > 0.1, i < 2);
+    }
+}
+
+#[test]
 fn bevy_transforms_preserve_wheel_pivots_and_camera_cycle() {
     let mut session = session();
     let car = &mut session.race.entrants[0].car;
@@ -305,7 +368,8 @@ fn bevy_transforms_preserve_wheel_pivots_and_camera_cycle() {
         - tyre.width as f32 * 0.5 * axle_y;
     assert!((bottom - car.wheels[0].ground_height as f32).abs() < 1e-4);
     assert!(transform.rotation.abs_diff_eq(
-        Quat::from_rotation_y(0.2) * Quat::from_rotation_x(1.4),
+        Quat::from_rotation_y(car.spec.wheel_steer(0, 0.2, car.speed()) as f32)
+            * Quat::from_rotation_x(1.4),
         1e-5
     ));
     assert!(app
@@ -1141,10 +1205,11 @@ fn probe_assertions(
 #[ignore = "requires a Vulkan display and F1_TEST_ASSETS"]
 fn rendered_car_review() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen22".into());
     let team = std::env::var("F1_TEST_TEAM").unwrap_or_else(|_| "mclaren".into());
     let options = Options::parse(
         [
-            "--assets", &root, "--team", &team, "--car", "gen22", "--size", "1600x900", "--camera",
+            "--assets", &root, "--team", &team, "--car", &car, "--size", "1600x900", "--camera",
             "cockpit", "--mute", "--frames", "10000",
         ]
         .into_iter()
@@ -1196,6 +1261,29 @@ fn car_review_contract(
     mut checked: Local<bool>,
 ) {
     if !session.ready || *checked {
+        return;
+    }
+    if options.car == "gen26" {
+        let mut applied = 0;
+        for (surface, name, handle, _) in &surfaces {
+            if let Some(path) = session.identities[surface.entrant]
+                .as_ref()
+                .and_then(|identity| {
+                    materials::car_texture(&options, identity, surface.lod, &name.0)
+                })
+            {
+                let material = materials.get(&handle.0).unwrap();
+                let texture = material.base_color_texture.as_ref().unwrap();
+                assert_eq!(
+                    server.get_path(texture.id()).unwrap().path(),
+                    std::path::Path::new(&path)
+                );
+                assert!(images.contains(texture.id()));
+                applied += 1;
+            }
+        }
+        info!("Checked {applied} GEN26 livery surfaces");
+        *checked = true;
         return;
     }
     // Assert the material seen by the renderer, including legacy asset packages.
@@ -1352,7 +1440,7 @@ fn car_review(
         }
     }
     if *frame % 60 == 50 && stage < 13 {
-        if stage == 5 || stage == 7 {
+        if options.car == "gen22" && (stage == 5 || stage == 7) {
             let view = cameras.iter().next().unwrap().0;
             let mut checked = 0;
             let team = &session.identities[session.player].as_ref().unwrap().team;

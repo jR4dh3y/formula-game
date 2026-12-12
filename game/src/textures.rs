@@ -2,7 +2,7 @@
 
 use bevy::{
     asset::RenderAssetUsages,
-    image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     prelude::*,
     render::{
         render_resource::{TextureDimension, TextureFormat, WgpuFeatures},
@@ -144,12 +144,16 @@ pub fn prepare(
             continue;
         };
         // Renderer lookup tables are data, not color textures. Never filter them.
-        if !server.get_path(*id).is_some_and(|path| {
-            let path = path.path();
-            path.extension().is_some_and(|ext| ext == "glb")
-                || path.starts_with("cars/gen22/tyres")
-                || path.starts_with("cars/gen22/liveries")
-        }) {
+        let Some(asset_path) = server.get_path(*id) else {
+            continue;
+        };
+        let path = asset_path.path();
+        let repeat = path.starts_with("cars/gen26/liveries");
+        if !(path.extension().is_some_and(|ext| ext == "glb")
+            || path.starts_with("cars/gen22/tyres")
+            || path.starts_with("cars/gen22/liveries")
+            || repeat)
+        {
             continue;
         }
         // Untracked: the placeholder must not announce itself as a change.
@@ -165,7 +169,7 @@ pub fn prepare(
         };
         let image = std::mem::replace(slot, placeholder);
         let scale = normal_scales.0.lock().unwrap().remove(id);
-        let task = workers().spawn(async move { process(image, scale, dropped, compress) });
+        let task = workers().spawn(async move { process(image, scale, dropped, compress, repeat) });
         jobs.running.push((*id, task));
     }
     let mut running = std::mem::take(&mut jobs.running);
@@ -185,7 +189,13 @@ pub fn prepare(
     jobs.pending = jobs.running.len();
 }
 
-fn process(mut image: Image, scale: Option<f32>, dropped: u32, compress: bool) -> Image {
+fn process(
+    mut image: Image,
+    scale: Option<f32>,
+    dropped: u32,
+    compress: bool,
+    repeat: bool,
+) -> Image {
     if let Some(scale) = scale {
         scale_normals(&mut image, scale);
     }
@@ -195,6 +205,12 @@ fn process(mut image: Image, scale: Option<f32>, dropped: u32, compress: bool) -
             ImageSampler::Descriptor(sampler) => sampler.clone(),
             ImageSampler::Default => ImageSamplerDescriptor::linear(),
         };
+        // GEN26 decal meshes use negative V coordinates. External PNGs
+        // need the same repeat mode as their embedded glTF originals.
+        if repeat {
+            sampler.address_mode_u = ImageAddressMode::Repeat;
+            sampler.address_mode_v = ImageAddressMode::Repeat;
+        }
         sampler.set_anisotropic_filter(16);
         sampler.mipmap_filter = ImageFilterMode::Linear;
         image.sampler = ImageSampler::Descriptor(sampler);
@@ -446,6 +462,27 @@ fn drop_top_mips(image: &mut Image, count: u32) {
 mod tests {
     use super::*;
     use bevy::{asset::RenderAssetUsages, render::render_resource::Extent3d};
+
+    #[test]
+    fn external_gen26_art_wraps_outside_the_first_uv_tile() {
+        let image = Image::new(
+            Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![255; 256],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        let processed = process(image, None, 0, false, true);
+        let ImageSampler::Descriptor(sampler) = processed.sampler else {
+            panic!("missing sampler")
+        };
+        assert!(matches!(sampler.address_mode_u, ImageAddressMode::Repeat));
+        assert!(matches!(sampler.address_mode_v, ImageAddressMode::Repeat));
+    }
 
     #[test]
     fn normal_strength_changes_tangent_slope_without_changing_colour_or_alpha() {

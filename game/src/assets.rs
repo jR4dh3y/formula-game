@@ -113,7 +113,8 @@ pub struct RigPart {
 }
 pub enum RigKind {
     Steering,
-    Upright,
+    Upright(usize),
+    FrontFlap,
     Drs,
 }
 
@@ -261,6 +262,33 @@ pub fn setup(mut commands: Commands, session: Res<Session>, mut images: ResMut<A
     );
 }
 
+/// Resolve the same chassis in the showroom and on the grid. Prefer a
+/// team's full model to replacing it with another team's lower-detail car.
+pub(crate) fn model_path(options: &Options, team: Option<&str>, opponent: bool) -> String {
+    let base = format!("cars/{}", options.car);
+    let resolve = |directory: &str| {
+        if opponent && matches!(options.car.as_str(), "gen22" | "gen26") {
+            let lod = format!("{directory}/car_lod1.glb");
+            if options.assets.join(&lod).is_file() {
+                return lod;
+            }
+        }
+        format!("{directory}/car.glb")
+    };
+    if options.car == "gen26" {
+        if let Some(team) = team {
+            let shared = (team == "racingbulls").then_some("redbull");
+            for id in std::iter::once(team).chain(shared) {
+                let path = resolve(&format!("{base}/teams/{id}"));
+                if options.assets.join(&path).is_file() {
+                    return path;
+                }
+            }
+        }
+    }
+    resolve(&base)
+}
+
 pub fn spawn_visuals(
     commands: &mut Commands,
     server: &AssetServer,
@@ -269,16 +297,8 @@ pub fn spawn_visuals(
 ) {
     let track = server
         .load(GltfAssetLabel::Scene(0).from_asset(format!("tracks/{}/visual.glb", options.track)));
-    let car =
-        server.load(GltfAssetLabel::Scene(0).from_asset(format!("cars/{}/car.glb", options.car)));
-    let lod1 = format!("cars/{}/car_lod1.glb", options.car);
-    let opponent = if matches!(options.car.as_str(), "gen22" | "gen26")
-        && options.assets.join(&lod1).is_file()
-    {
-        server.load(GltfAssetLabel::Scene(0).from_asset(lod1))
-    } else {
-        car.clone()
-    };
+    let player_shadow = (options.car == "gen22")
+        .then(|| server.load(GltfAssetLabel::Scene(0).from_asset(model_path(options, None, true))));
     let distant = (options.car == "gen22"
         && session.race.entrants.len() > 1
         && options.assets.join("cars/gen22/car_lod2.glb").is_file())
@@ -290,40 +310,16 @@ pub fn spawn_visuals(
             Transform::default(),
         ))
         .observe(visual_ready);
-    // 2026 cars race in their own team's model: full detail for the player,
-    // the lighter LOD for opponents. Teams without one use the base car.
-    let team_scene = |index: usize| {
-        if options.car != "gen26" {
-            return None;
-        }
-        let team = session.identities.get(index)?.as_ref()?.team.as_str();
-        // Racing Bulls share Red Bull's chassis.
-        let team = if team == "racingbulls" {
-            "redbull"
-        } else {
-            team
-        };
-        let file = if index == session.player {
-            "car.glb"
-        } else {
-            "car_lod1.glb"
-        };
-        let path = format!("cars/gen26/teams/{team}/{file}");
-        options
-            .assets
-            .join(&path)
-            .is_file()
-            .then(|| server.load(GltfAssetLabel::Scene(0).from_asset(path)))
-    };
-    let mut handles = vec![track, car.clone(), opponent.clone()];
+    let mut handles = vec![track];
+    handles.extend(player_shadow.clone());
     for (index, entrant) in session.race.entrants.iter().enumerate() {
-        let scene = team_scene(index).unwrap_or_else(|| {
-            if index == session.player {
-                car.clone()
-            } else {
-                opponent.clone()
-            }
-        });
+        let team = session
+            .identities
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|identity| identity.team.as_str());
+        let path = model_path(options, team, index != session.player);
+        let scene = server.load(GltfAssetLabel::Scene(0).from_asset(path));
         handles.push(scene.clone());
         commands
             .spawn((
@@ -358,7 +354,7 @@ pub fn spawn_visuals(
                     .observe(visual_ready);
                 }
                 let shadow = if index == session.player && options.car == "gen22" {
-                    Some(opponent.clone())
+                    player_shadow.clone()
                 } else {
                     distant.clone()
                 };
@@ -374,14 +370,14 @@ pub fn spawn_visuals(
                     ))
                     .observe(visual_ready);
                 }
-                if index == session.player && options.car == "gen22" {
+                if index == session.player && matches!(options.car.as_str(), "gen22" | "gen26") {
                     // Approximate daylight bouncing into the shaded cockpit. Short range
                     // keeps the fill on the controls and hands rather than the bodywork.
                     car.spawn((
                         Name::new("cockpit-bounce"),
                         PointLight {
                             color: Color::srgb(0.85, 0.91, 1.0),
-                            intensity: 4000.,
+                            intensity: if options.car == "gen26" { 6500. } else { 4000. },
                             range: 0.85,
                             radius: 0.15,
                             shadow_maps_enabled: false,
@@ -415,6 +411,7 @@ fn visual_ready(
     event: On<WorldInstanceReady>,
     mut commands: Commands,
     cars: Query<&CarScene>,
+    options: Res<Options>,
     children: Query<&Children>,
     nodes: Query<(&Name, &Transform)>,
     material_names: Query<&bevy::gltf::GltfMaterialName>,
@@ -425,7 +422,17 @@ fn visual_ready(
     mut exit: MessageWriter<AppExit>,
 ) {
     if let Ok(car) = cars.get(event.entity) {
+        // Converted GEN26 rigs group the display, grips and LEDs around
+        // one pivot. Only older unrigged scenes need the material fallback.
+        let has_rack = children.iter_descendants(event.entity).any(|entity| {
+            nodes
+                .get(entity)
+                .is_ok_and(|(name, _)| name.as_str() == "steering_wheel")
+        });
         let pivot = children.iter_descendants(event.entity).find_map(|entity| {
+            if has_rack {
+                return None;
+            }
             let name = material_names.get(entity).ok()?;
             if !matches!(name.0.as_str(), "RBRWHEEL10" | "redbull_steeringwheel.004") {
                 return None;
@@ -475,8 +482,7 @@ fn visual_ready(
                             commands.entity(entity).insert(Mesh3d(meshes.add(inset)));
                         }
                     }
-                } else if (car.entrant == session.player
-                    && session.identities[car.entrant].is_some())
+                } else if (car.entrant == session.player && options.car == "gen22")
                     || car.lod.is_some()
                 {
                     // Dedicated LOD silhouettes cast the sun; visible geometry receives it.
@@ -511,13 +517,40 @@ fn visual_ready(
                     ));
                 }
             }
-            if session
-                .identities
-                .get(car.entrant)
-                .is_some_and(Option::is_some)
-            {
+            if matches!(options.car.as_str(), "gen22" | "gen26") {
                 if car.entrant == session.player && material_names.contains(entity) {
                     match material_names.get(entity).map(|name| name.0.as_str()) {
+                        Ok(name)
+                            if options.car == "gen26"
+                                && name.to_ascii_lowercase().contains("lcd") =>
+                        {
+                            commands
+                                .entity(entity)
+                                .insert(crate::wheel_dash::WheelPart::Panel(car.entrant));
+                        }
+                        Ok(name)
+                            if options.car == "gen26"
+                                && has_rack
+                                && name
+                                    .split('.')
+                                    .next()
+                                    .is_some_and(|part| part.ends_with("sw_decals")) =>
+                        {
+                            commands
+                                .entity(entity)
+                                .insert(crate::wheel_dash::WheelPart::Legends(car.entrant));
+                        }
+                        // GEN26 donors use extra faces over the LCD for a
+                        // static charge gauge. Keep them only on AI wheels.
+                        Ok(name)
+                            if options.car == "gen26"
+                                && (name.starts_with("kers_")
+                                    || name.starts_with("whitelight.")
+                                    || name == "whitelight")
+                                && has_rack =>
+                        {
+                            commands.entity(entity).insert(Visibility::Hidden);
+                        }
                         Ok("wheel_screen") => {
                             commands
                                 .entity(entity)
@@ -532,8 +565,14 @@ fn visual_ready(
                     }
                 }
                 let kind = match name.as_str() {
-                    "steering_wheel" if car.entrant == session.player => Some(RigKind::Steering),
-                    "upright_fl" | "upright_fr" => Some(RigKind::Upright),
+                    "steering_wheel" if car.entrant == session.player || options.car == "gen26" => {
+                        Some(RigKind::Steering)
+                    }
+                    "upright_fl" => Some(RigKind::Upright(0)),
+                    "upright_fr" => Some(RigKind::Upright(1)),
+                    "upright_rl" => Some(RigKind::Upright(2)),
+                    "upright_rr" => Some(RigKind::Upright(3)),
+                    "front_flap" => Some(RigKind::FrontFlap),
                     "drs_flap" => Some(RigKind::Drs),
                     _ => None,
                 };
@@ -634,7 +673,13 @@ pub fn check_loading(
     let started = *visuals.started.get_or_insert(time.elapsed_secs_f64());
     let textures: Vec<_> = surfaces
         .iter()
-        .filter(|(name, _)| name.0.starts_with("source_paint_") || name.0 == "tyre")
+        .filter(|(name, _)| {
+            name.0.starts_with("source_paint_")
+                || name.0 == "tyre"
+                || name.0.contains("number")
+                || name.0.starts_with("redbull_paint")
+                || name.0.starts_with("redbull_decals")
+        })
         .filter_map(|(_, handle)| {
             materials
                 .get(&handle.0)?
@@ -752,6 +797,35 @@ fn grounded_hub(
     chassis.compute_affine().inverse().transform_point3(world)
 }
 
+fn hub_transform(
+    pose: &Pose,
+    car: &racecraft_sim::Car,
+    index: usize,
+    rest: Transform,
+) -> Transform {
+    let spec = &car.spec;
+    let wheel = &spec.wheels[index];
+    let steer = spec.wheel_steer(index, pose.steer, car.speed()) as f32;
+    // GEN22 uprights have a baked local orientation. New GEN26 hubs
+    // share identical rest axes with their matching wheel.
+    let rotation = Quat::from_rotation_z(axle_counter_roll(pose, &spec.wheels, index))
+        * rest.rotation
+        * Quat::from_rotation_y(steer);
+    let translation = grounded_hub(
+        &pose_transform(pose),
+        rest.translation,
+        rotation,
+        pose.ground[index] as f32,
+        wheel.radius as f32,
+        wheel.width as f32,
+    );
+    Transform {
+        translation,
+        rotation,
+        ..rest
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub fn sync_cars(
     session: Res<Session>,
@@ -795,28 +869,10 @@ pub fn sync_cars(
     }
     for (visual, mut transform) in &mut wheels {
         let pose = &poses[visual.entrant];
-        let steer = if visual.wheel < 2 {
-            pose.steer as f32
-        } else {
-            0.0
-        };
-        *transform = visual.rest;
-        let spec = &session.race.entrants[visual.entrant].car.spec;
-        transform.rotation =
-            Quat::from_rotation_z(axle_counter_roll(pose, &spec.wheels, visual.wheel))
-                * Quat::from_rotation_y(steer)
-                * visual.rest.rotation
-                * Quat::from_rotation_x(pose.wheels[visual.wheel] as f32);
-        let chassis = pose_transform(pose);
-        let wheel = &spec.wheels[visual.wheel];
-        transform.translation = grounded_hub(
-            &chassis,
-            visual.rest.translation,
-            transform.rotation,
-            pose.ground[visual.wheel] as f32,
-            wheel.radius as f32,
-            wheel.width as f32,
-        );
+        let car = &session.race.entrants[visual.entrant].car;
+        *transform = hub_transform(pose, car, visual.wheel, visual.rest);
+        // The upright has the same travel and steer. Only the rotor spins.
+        transform.rotate_local_x(pose.wheels[visual.wheel] as f32);
     }
     for (visual, mut transform) in &mut steering_wheels {
         *transform = visual.rest;
@@ -832,7 +888,15 @@ pub fn sync_cars(
         let rotation = match part.kind {
             // Driver looks along local +Z: left (+X) moves down for an anticlockwise turn.
             RigKind::Steering => Quat::from_rotation_z(-pose.steer as f32 * 6.),
-            RigKind::Upright => Quat::from_rotation_y(pose.steer as f32),
+            RigKind::Upright(index) => {
+                let car = &session.race.entrants[part.entrant].car;
+                *transform = hub_transform(pose, car, index, part.rest);
+                continue;
+            }
+            RigKind::FrontFlap => {
+                let car = &session.race.entrants[part.entrant].car;
+                Quat::from_rotation_x(-0.13 * car.active_aero.position as f32)
+            }
             // Every car's flap follows its own simulated DRS actuator.
             RigKind::Drs => Quat::from_rotation_x(
                 session.rig.drs.open_angle * {
@@ -847,23 +911,6 @@ pub fn sync_cars(
             ),
         };
         transform.rotation = part.rest.rotation * rotation;
-        if matches!(part.kind, RigKind::Upright) {
-            let car = &session.race.entrants[part.entrant].car;
-            let index = if part.rest.translation.x > 0. { 0 } else { 1 };
-            let wheel = &car.spec.wheels[index];
-            // Like the wheels: square to the axle's road, not the rolled body.
-            transform.rotation =
-                Quat::from_rotation_z(axle_counter_roll(pose, &car.spec.wheels, index))
-                    * transform.rotation;
-            transform.translation = grounded_hub(
-                &pose_transform(pose),
-                part.rest.translation,
-                transform.rotation,
-                pose.ground[index] as f32,
-                wheel.radius as f32,
-                wheel.width as f32,
-            );
-        }
     }
     for (driver, mut weights) in &mut drivers {
         // Same wheel angle as `RigKind::Steering`, so the hands stay on the grips.
@@ -1063,6 +1110,26 @@ pub fn helmet_visibility(
 #[cfg(test)]
 mod rig_tests {
     use super::*;
+    #[test]
+    fn team_models_take_priority_over_shared_and_base_cars() {
+        let mut options = Options::parse(["--car".into(), "gen26".into()].into_iter()).unwrap();
+        options.assets = std::env::temp_dir().join(format!("f1-models-{}", std::process::id()));
+        let path = |opponent| model_path(&options, Some("racingbulls"), opponent);
+        assert_eq!(path(false), "cars/gen26/car.glb");
+        for team in ["redbull", "racingbulls"] {
+            let dir = format!("cars/gen26/teams/{team}");
+            std::fs::create_dir_all(options.assets.join(&dir)).unwrap();
+            let full = format!("{dir}/car.glb");
+            std::fs::write(options.assets.join(&full), []).unwrap();
+            assert_eq!(path(true), full);
+            let lod = format!("{dir}/car_lod1.glb");
+            std::fs::write(options.assets.join(&lod), []).unwrap();
+            assert_eq!(path(true), lod);
+            assert_eq!(path(false), full);
+        }
+        std::fs::remove_dir_all(options.assets).unwrap();
+    }
+
     #[test]
     fn opponent_lods_share_a_crossfade_without_a_visibility_gap() {
         let near = opponent_range(false, OPPONENT_LOD_DISTANCE);

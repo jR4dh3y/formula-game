@@ -1559,7 +1559,7 @@ fn driver_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     if draft.car == "rb6" {
         ui.heading("Red Bull Racing");
         ui.label(
-            "The 2010 RB6 races in its own livery. Pick the 2022 car under Car to choose a team.",
+            "The 2010 RB6 races in its own livery. Pick GEN22 or GEN26 under Car to choose a team.",
         );
         return;
     }
@@ -1605,11 +1605,11 @@ fn car_driver_page(ui: &mut egui::Ui, frontend: &mut Frontend, preview: &car_pre
         .teams
         .selection(&frontend.draft.team, &frontend.draft.driver)
         .ok();
-    if frontend.draft.car == "gen22" {
-        if let Some((team, driver)) = identity {
-            ui.heading(format!("#{}  {}", driver.number, driver.name));
-            ui.label(RichText::new(&team.name).color(DIM));
-        }
+    if let Some((team, driver)) =
+        identity.filter(|_| matches!(frontend.draft.car.as_str(), "gen22" | "gen26"))
+    {
+        ui.heading(format!("#{}  {}", driver.number, driver.name));
+        ui.label(RichText::new(&team.name).color(DIM));
     } else if let Some(car) = frontend
         .catalog
         .cars

@@ -36,6 +36,9 @@ use bevy_egui::{egui, EguiContext, EguiSchedule, PrimaryEguiContext};
 #[derive(Component)]
 pub enum WheelPart {
     Screen(usize),
+    /// GEN26 screens have inconsistent front/back texture islands.
+    Panel(usize),
+    Legends(usize),
     Leds(usize),
     /// A wheel rim with no display of its own.
     Mount(usize),
@@ -278,8 +281,11 @@ pub fn attach(
 ) {
     for (entity, part, mesh, material, transform, visual, parent) in &parts {
         commands.entity(entity).remove::<WheelPart>();
-        let (WheelPart::Screen(entrant) | WheelPart::Leds(entrant) | WheelPart::Mount(entrant)) =
-            *part;
+        let (WheelPart::Screen(entrant)
+        | WheelPart::Panel(entrant)
+        | WheelPart::Legends(entrant)
+        | WheelPart::Leds(entrant)
+        | WheelPart::Mount(entrant)) = *part;
         if entrant != session.player {
             continue;
         }
@@ -332,6 +338,26 @@ pub fn attach(
                 );
                 commands.spawn(housing);
                 commands.spawn(screen);
+            }
+            WheelPart::Legends(_) => {
+                if let Some(clean) = single_decal_layer(source) {
+                    commands.entity(entity).insert(Mesh3d(meshes.add(clean)));
+                }
+            }
+            WheelPart::Panel(_) => {
+                let Some(panel) = panel_mesh(source) else {
+                    continue;
+                };
+                dash.compact = false;
+                commands.entity(entity).insert((
+                    Mesh3d(meshes.add(panel)),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color_texture: Some(dash.screen.clone()),
+                        unlit: true,
+                        cull_mode: None,
+                        ..default()
+                    })),
+                ));
             }
             WheelPart::Screen(_) => {
                 dash.compact = false;
@@ -389,6 +415,47 @@ pub fn attach(
             }
         }
     }
+}
+
+// The GEN26 wheel decal atlases wrap vertically. The detailed negative-V
+// islands have a coarser overlapping copy one tile higher. Drawing both
+// blends the same lettering twice and stretches the rotary scales.
+fn single_decal_layer(mut mesh: Mesh) -> Option<Mesh> {
+    let VertexAttributeValues::Float32x2(uv) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)? else {
+        return None;
+    };
+    let indices = mesh.indices()?.iter().map(|i| i as u32).collect::<Vec<_>>();
+    let mut kept = Vec::with_capacity(indices.len());
+    for triangle in indices.chunks_exact(3) {
+        if triangle.iter().any(|&i| uv[i as usize][1] < 0.) {
+            kept.extend_from_slice(triangle);
+        }
+    }
+    // Leave single-tile meshes untouched, including Ferrari's V=0 seams.
+    if kept.is_empty() || !uv.iter().any(|p| p[1] > 0.) || kept.len() == indices.len() {
+        return None;
+    }
+    mesh.insert_indices(Indices::U32(kept));
+    Some(mesh)
+}
+
+// Project in wheel-local space so both faces of the LCD read the same way,
+// including cars whose source display uses only negative V coordinates.
+fn panel_mesh(mut mesh: Mesh) -> Option<Mesh> {
+    let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?;
+    let mut bounds = Rect::EMPTY;
+    for p in points {
+        bounds = bounds.union_point(Vec2::new(p[0], p[1]));
+    }
+    if bounds.size().min_element() <= 0. {
+        return None;
+    }
+    let uv: Vec<[f32; 2]> = points
+        .iter()
+        .map(|p| ((bounds.max - Vec2::new(p[0], p[1])) / bounds.size()).to_array())
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    Some(mesh)
 }
 
 /// Driver-facing quad (normal −Z) whose texture's left edge is the driver's
@@ -519,6 +586,33 @@ pub fn lights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_legends_keep_the_detail_layer_and_single_tile_art() {
+        let mut mesh = screen_quad(Vec2::ONE, Vec3::ZERO);
+        assert!(single_decal_layer(mesh.clone()).is_none());
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0., 0.], [1., -0.7], [1., 0.], [0., 0.6]],
+        );
+        let cleaned = single_decal_layer(mesh).unwrap();
+        assert_eq!(
+            cleaned.indices().unwrap().iter().collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn gen26_panel_faces_the_driver_even_without_usable_source_uvs() {
+        let mut panel = screen_quad(Vec2::new(0.096, 0.056), Vec3::new(0., 0.1, -0.03));
+        panel.remove_attribute(Mesh::ATTRIBUTE_UV_0);
+        let panel = panel_mesh(panel).unwrap();
+        let Some(VertexAttributeValues::Float32x2(uv)) = panel.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing projected display UVs");
+        };
+        assert_eq!(uv, &[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+    }
 
     #[test]
     fn lcd_rendering_resumes_when_leaving_chase_view() {

@@ -65,7 +65,7 @@ impl Options {
   --weather clear|storm   sky and thunder; track always stays dry
   --car gen22|gen26|rb6  car era (default: gen22; rb22 is a deprecated alias)
   --drift             drift mode: the Thar on the drift park, scored on angle and speed
-  --team ID           2022 team (default: first team in teams.json)
+  --team ID           roster team (default: first team in teams.json)
   --driver ID         driver in that team (default: its first driver)
   --laps N            race length (default: 3)
   --opponents N       AI cars (default: 7)

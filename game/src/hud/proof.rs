@@ -20,8 +20,14 @@ struct Proof {
 fn rendered_timing_and_pass_states() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
     let size = std::env::var("F1_TEST_SIZE").unwrap_or_else(|_| "1920x1080".into());
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen22".into());
+    let team = std::env::var("F1_TEST_TEAM").unwrap_or_default();
     let options = Options::parse(
         [
+            "--team",
+            &team,
+            "--car",
+            &car,
             "--assets",
             &root,
             "--size",
@@ -82,6 +88,9 @@ fn fixture(
         entrant.car.powertrain.gear = 5;
         // DRS earned: the digital frame shows the armed lamp.
         entrant.car.drs.available = true;
+        // Replace the pre-grid averages with this paused fixture's readings.
+        session.telemetry.speed = Default::default();
+        session.telemetry.rpm = Default::default();
         session.telemetry.splits = [
             Some(telemetry::Split {
                 time: 32.123,
@@ -130,7 +139,13 @@ fn fixture(
     }
     if proof.frame == 60 {
         frontend.display.layout = Layout::Gauges;
-        session.race.entrants[player].car.drs.flap = 1.0;
+        let car = &mut session.race.entrants[player].car;
+        if car.spec.hybrid.is_some() {
+            car.battery.mode = racecraft_sim::hybrid::DeployMode::Harvest;
+            car.drs.available = false;
+        } else {
+            car.drs.flap = 1.0;
+        }
         session.telemetry.pass.as_mut().unwrap().gained = false;
         session.telemetry.pass.as_mut().unwrap().position = 6;
     }
@@ -152,17 +167,22 @@ fn fixture(
             hold: 1.,
         };
     }
-    if proof.frame == 30 {
-        assert_eq!(
-            instruments::DrsLamp::of(&session),
-            Some(instruments::DrsLamp::Ready)
-        );
-    }
-    if proof.frame == 75 {
-        assert_eq!(
-            instruments::DrsLamp::of(&session),
-            Some(instruments::DrsLamp::Open)
-        );
+    if matches!(proof.frame, 30 | 75) {
+        if session.race.entrants[player].car.spec.hybrid.is_some() {
+            let lamp = instruments::EnergyLamp::of(&session).unwrap();
+            if proof.frame == 30 {
+                assert!(lamp.overtake_ready);
+            } else {
+                assert_eq!(lamp.mode, racecraft_sim::hybrid::DeployMode::Harvest);
+            }
+        } else {
+            let expected = if proof.frame == 30 {
+                instruments::DrsLamp::Ready
+            } else {
+                instruments::DrsLamp::Open
+            };
+            assert_eq!(instruments::DrsLamp::of(&session), Some(expected));
+        }
     }
     if proof.frame == 110 {
         session.race.phase = Phase::Finished;

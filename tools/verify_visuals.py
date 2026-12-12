@@ -23,16 +23,16 @@ def competitors(excluded=()):
 
 
 def video(preset, enabled):
-    value = dict(anti_alias='Taa', sharpening=0, shadow_resolution=2048, shadow_cascades=2,
+    value = dict(anti_alias='Taa', sharpening=.24, shadow_resolution=2048, shadow_cascades=3,
                  shadow_distance=70, shadow_filter='Soft', contact_shadows=True,
-                 ambient_occlusion='Off', sky='Medium', texture='Half', ai_detail='Medium',
-                 tonemapping='AcesFitted', exposure=0, saturation=1.05, contrast=1.01,
+                 ambient_occlusion='Medium', sky='Medium', texture='Half', ai_detail='Medium',
+                 tonemapping='AcesFitted', exposure=0, saturation=1.02, contrast=1.025,
                  temperature=0, bloom=.08, vignette=0, chromatic_aberration=0, motion_blur=.18,
-                 depth_of_field=False, bokeh=False, focus_distance=30, haze=.018, effects='High',
+                 depth_of_field=False, bokeh=False, focus_distance=30, haze=.075, effects='High',
                  surface_detail=True, cinematic_lighting=True, camera_motion=True,
                  mirrors=True)
     if preset == 'low':
-        value.update(anti_alias='Fxaa', shadow_resolution=1024, shadow_cascades=2,
+        value.update(anti_alias='Fxaa', sharpening=0, ambient_occlusion='Off', shadow_resolution=1024, shadow_cascades=2,
                      shadow_distance=90, shadow_filter='Hard', contact_shadows=False,
                      texture='Quarter', ai_detail='Low', saturation=1, contrast=1,
                      haze=0, effects='Off', surface_detail=False, cinematic_lighting=False,

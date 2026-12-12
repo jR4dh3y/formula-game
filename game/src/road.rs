@@ -75,6 +75,12 @@ fn heights(size: u32) -> Vec<f32> {
         .collect()
 }
 
+fn asphalt(name: &str) -> bool {
+    (name.contains("road") || name.contains("asph") || name.contains("tarmac"))
+        && !name.contains("grass")
+        && !name.contains("wall")
+}
+
 pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let size = 256_u32;
     let mut normal = Vec::new();
@@ -85,8 +91,8 @@ pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         for x in 0..size {
             let h = height(x, y, size);
             let n = Vec3::new(
-                (h - height((x + 1) % size, y, size)) * 0.6,
-                (h - height(x, (y + 1) % size, size)) * 0.6,
+                (h - height((x + 1) % size, y, size)) * 0.9,
+                (h - height(x, (y + 1) % size, size)) * 0.9,
                 1.,
             )
             .normalize();
@@ -166,8 +172,7 @@ pub fn prepare(
         originals
             .entry(handle.0.id())
             .or_insert_with(|| (name.clone(), material.clone()));
-        let asphalt = name.contains("road") || name.contains("asphalt");
-        if asphalt && enabled {
+        if asphalt(&name) && enabled {
             let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) else {
                 continue;
             };
@@ -214,22 +219,80 @@ fn calibrate(
     if !enabled {
         return m;
     }
-    if name.contains("road") || name.contains("asphalt") {
+    if asphalt(name) {
         m.normal_map_texture = Some(detail.normal.clone());
         m.normal_map_channel = UvChannel::Uv1;
         m.metallic_roughness_texture = Some(detail.roughness.clone());
         m.metallic_roughness_channel = UvChannel::Uv1;
-        m.perceptual_roughness = 0.7;
+        m.base_color = m.base_color.darker(0.13);
+        m.perceptual_roughness = 0.76;
         m.metallic = 0.;
         m.reflectance = 0.5;
-    } else if name.contains("kerb") {
-        m.perceptual_roughness = 0.48;
+    } else if name.contains("kerb") || name.contains("curb") {
+        m.perceptual_roughness = 0.39;
         m.reflectance = 0.5;
     } else if name.contains("grass") {
         m.perceptual_roughness = 0.95;
         m.reflectance = 0.3;
     }
     m
+}
+
+/// A single draw for box outlines, axle markers and faded launch streaks.
+/// Sample each corner separately so paint follows the slope at Spa.
+fn grid_paint(track: &racecraft_sim::Track) -> Mesh {
+    let mut positions = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    for slot in 0..22 {
+        let (origin, yaw) = track.grid_slot(slot);
+        let forward = glam::DVec3::new(yaw.sin(), 0., yaw.cos());
+        let left = glam::DVec3::Y.cross(forward);
+        let mut strip =
+            |x: f64, width: f64, start: f64, end: f64, rgb: [f32; 3], fade: [f32; 2]| {
+                let base = positions.len() as u32;
+                for (side, along, alpha) in [
+                    (-0.5, start, fade[0]),
+                    (-0.5, end, fade[1]),
+                    (0.5, end, fade[1]),
+                    (0.5, start, fade[0]),
+                ] {
+                    let mut p = origin + forward * along + left * (x + side * width);
+                    if let Some(hit) = track.collision.ground(p + glam::DVec3::Y) {
+                        p.y = hit.height + 0.009;
+                    }
+                    positions.push(p.as_vec3().to_array());
+                    colors.push([rgb[0], rgb[1], rgb[2], alpha]);
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            };
+        let white = [0.78, 0.77, 0.72];
+        strip(0., 2.54, 2.79, 2.91, white, [0.9; 2]);
+        for sign in [-1., 1.] {
+            strip(sign * 1.21, 0.12, -1.85, 2.79, white, [0.87; 2]);
+            strip(sign * 1.47, 0.4, 1.63, 1.74, [0.92, 0.59, 0.015], [0.95; 2]);
+            for band in -2_i32..=2 {
+                let alpha = if band.abs() == 2 { 0.06 } else { 0.15 };
+                strip(
+                    sign * 0.75 + f64::from(band) * 0.07,
+                    0.07,
+                    -1.8,
+                    2.72,
+                    [0.012; 3],
+                    [alpha, 0.],
+                );
+            }
+        }
+    }
+    let normals = vec![[0., 1., 0.]; positions.len()];
+    Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(indices))
 }
 
 pub fn rubber_line(
@@ -257,6 +320,20 @@ pub fn rubber_line(
     }
     *installed = Some(key);
     let track = &session.race.track;
+    if frontend.draft.track == "spa" {
+        commands.spawn((
+            crate::assets::RaceVisualRoot,
+            Mesh3d(meshes.add(grid_paint(track))),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.68,
+                reflectance: 0.34,
+                ..default()
+            })),
+            Transform::IDENTITY,
+            bevy::light::NotShadowCaster,
+        ));
+    }
     let mut positions = Vec::new();
     let mut colors = Vec::new();
     let mut indices = Vec::new();
@@ -314,4 +391,27 @@ pub fn rubber_line(
         },
         bevy::light::NotShadowCaster,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spa_start_gets_aggregate_without_painting_grass_or_walls() {
+        for name in [
+            "ground:spa-asph-start",
+            "ground:spa-road-pit",
+            "ground:spa-asphalt-l",
+        ] {
+            assert!(asphalt(name));
+        }
+        for name in [
+            "ground:spa-asph-grass",
+            "ground:spa-curb-r",
+            "tarmac-wall-2-g2",
+        ] {
+            assert!(!asphalt(name));
+        }
+    }
 }

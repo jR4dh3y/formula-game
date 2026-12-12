@@ -56,7 +56,7 @@ impl Quality {
         match self {
             Self::Low => "Basic shadows and FXAA. For integrated graphics.",
             Self::Medium => "Temporal antialiasing, no screen-space effects.",
-            Self::High => "Bloom, motion blur, contact shadows and asphalt detail.",
+            Self::High => "Ambient occlusion, contact shadows and asphalt detail.",
             Self::Ultra => "Ambient occlusion, sharpest shadows and the richest sky.",
         }
     }
@@ -70,15 +70,15 @@ impl Quality {
             } else {
                 AntiAlias::Taa
             },
-            sharpening: 0.,
+            sharpening: if self >= High { 0.24 } else { 0. },
             shadow_resolution: match self {
                 Low => 1024,
                 Medium | High => 2048,
                 Ultra => 4096,
             },
             shadow_cascades: match self {
-                Low => 2,
-                Medium | High => 2,
+                Low | Medium => 2,
+                High => 3,
                 Ultra => 4,
             },
             shadow_distance: if self == High { 70. } else { 90. },
@@ -90,7 +90,7 @@ impl Quality {
             contact_shadows: self >= High,
             ambient_occlusion: match self {
                 Low | Medium => Level::Off,
-                High => Level::Off,
+                High => Level::Medium,
                 Ultra => Level::High,
             },
             sky: if self == Ultra {
@@ -109,7 +109,7 @@ impl Quality {
                 Medium | High => Level::Medium,
                 Ultra => Level::High,
             },
-            saturation: if self >= Medium { 1.05 } else { 1. },
+            saturation: if self >= Medium { 1.02 } else { 1. },
             surface_detail: self >= Medium,
             cinematic_lighting: self >= Medium,
             camera_motion: self >= Medium,
@@ -122,8 +122,8 @@ impl Quality {
                 Level::Off
             },
             bloom: if self >= High { 0.08 } else { 0. },
-            haze: if self >= Medium { 0.018 } else { 0. },
-            contrast: if self >= Medium { 1.01 } else { 1. },
+            haze: if self >= Medium { 0.075 } else { 0. },
+            contrast: if self >= Medium { 1.025 } else { 1. },
             motion_blur: if self >= High { 0.18 } else { 0. },
             ..Video::default()
         }
@@ -411,6 +411,12 @@ impl Video {
         ] {
             section.contrast = self.contrast;
         }
+        if self.cinematic_lighting {
+            // Bevy centres contrast around 0.5 in linear HDR. Compensate the
+            // negative offset in the toe so dark paint retains its hue.
+            grading.shadows.lift = (self.contrast - 1.).max(0.) * 0.48;
+            grading.shadows.gamma = 1.06;
+        }
         grading
     }
 }
@@ -547,8 +553,8 @@ pub fn apply(
         if let Some(quality_level) = video.ambient_occlusion() {
             camera.insert(ScreenSpaceAmbientOcclusion {
                 quality_level,
-                radius: 0.32,
-                constant_object_thickness: 0.12,
+                radius: 0.56,
+                constant_object_thickness: 0.20,
             });
         }
         if video.contact_shadows && video.anti_alias != AntiAlias::Msaa4 {
@@ -601,8 +607,8 @@ pub fn apply(
         if video.haze > 0. {
             camera.insert(DistanceFog {
                 color: Color::srgba(0.62, 0.70, 0.80, 1.0),
-                falloff: FogFalloff::Exponential {
-                    density: video.haze * 0.004,
+                falloff: FogFalloff::ExponentialSquared {
+                    density: video.haze * 0.014,
                 },
                 ..default()
             });

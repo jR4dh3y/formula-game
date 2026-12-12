@@ -17,6 +17,15 @@ teams=$("$python" -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]
     "$repo/tools/car/gen26_teams.json")
 base=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["base"])' \
     "$repo/tools/car/gen26_teams.json")
+# Keep the first pass out of the live asset tree. The second pass requires
+# both converted GEN22 driver meshes (built first by tools/build_assets.sh).
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+library=${GEN26_BLEND_DIR:-$repo/raw/gen26/blend}
+rig() {
+    "$blender" -b --disable-autoexec --factory-startup --python-exit-code 1 \
+        -P "$repo/tools/car/rig_gen26.py" -- "$1" "$2" "$library"
+}
 built=false
 for team in $teams; do
     model="$source_dir/$team.glb"
@@ -24,8 +33,14 @@ for team in $teams; do
         echo "skipping $team: $model not found" >&2
         continue
     fi
+    if [[ $built == false ]]; then
+        rig "$assets/cars/gen22" "$stage"
+    fi
     "$blender" -b --disable-autoexec --factory-startup --python-exit-code 1 \
-        -P "$repo/tools/car/prepare_gen26.py" -- "$model" "$assets/cars/gen26/teams/$team"
+        -P "$repo/tools/car/prepare_gen26.py" -- "$model" "$stage/$team"
+    rig "$stage/$team" "$stage/output/$team"
+    mkdir -p "$assets/cars/gen26/teams/$team"
+    cp "$stage/output/$team"/car* "$assets/cars/gen26/teams/$team/"
     built=true
 done
 if [[ -f "$source_dir/$base.glb" ]]; then
