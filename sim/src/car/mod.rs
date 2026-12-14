@@ -562,6 +562,7 @@ impl Car {
                         harvest_button: input.harvest,
                         overtake_available: self.drs.available,
                         auto_overtake: self.assists.auto_drs,
+                        anywhere: self.assists.drs_anywhere,
                         throttle,
                         brake,
                         speed: forward_speed.max(0.0),
@@ -705,7 +706,7 @@ impl Car {
             // Contact patch velocity in the body frame, then in the wheel frame.
             let point_forward = forward_speed - self.yaw_rate * ly;
             let point_left = lateral_speed + self.yaw_rate * lx;
-            let delta = if front { self.steer_angle } else { 0.0 };
+            let delta = spec.wheel_steer(index, self.steer_angle, speed);
             let (sin_delta, cos_delta) = delta.sin_cos();
             let wheel_long = point_forward * cos_delta + point_left * sin_delta;
             let wheel_lat = -point_forward * sin_delta + point_left * cos_delta;
@@ -715,7 +716,9 @@ impl Car {
             // Relaxation: lateral force builds over ~0.4 m of rolling, not instantly.
             let relaxation = (wheel_long.abs().max(4.0) * dt / 0.4).min(1.0);
             let previous = self.wheels[index].lateral_force;
-            let lateral = previous + (target - previous) * relaxation;
+            // Relaxation cannot carry asphalt grip onto grass or an unloaded wheel.
+            let lateral =
+                (previous + (target - previous) * relaxation).clamp(-available, available);
             let longitudinal_room = (available * available - lateral * lateral * 0.85)
                 .max(available * available * 0.15)
                 .sqrt();
@@ -872,8 +875,10 @@ impl Car {
             state.ground_height = contact.ground_height;
             state.lateral_force = fy;
             if !locked {
-                let spin = if spinning { 1.25 } else { 1.0 };
-                state.rotation = (state.rotation + wheel_long * spin / wheel_spec.radius * dt)
+                // Use the same signed tread slip that heats the tyre. Spinning
+                // driven wheels can turn even with the chassis at rest.
+                let tread_speed = wheel_long + drive_force.signum() * slip_speed;
+                state.rotation = (state.rotation + tread_speed / wheel_spec.radius * dt)
                     .rem_euclid(std::f64::consts::TAU);
             }
         }
@@ -1186,6 +1191,27 @@ mod tests {
         run(&mut car, &track, throttle, 1.0);
         assert!(car.yaw_rate.abs() < 0.05, "yaw drift {}", car.yaw_rate);
         assert!(car.powertrain.gear >= 2);
+    }
+
+    #[test]
+    fn wheelspin_turns_the_driven_wheels_from_rest() {
+        let track = oval_track();
+        let mut car = car_on(&track);
+        car.assists.traction = 0.;
+        car.powertrain.gear = 1;
+        car.step(
+            &CarInput {
+                throttle: 1.,
+                ..CarInput::default()
+            },
+            &track,
+            1. / 360.,
+        );
+        for wheel in &car.wheels[2..] {
+            assert!(wheel.spinning);
+            assert!(wheel.rotation > 0.);
+        }
+        assert_eq!(car.wheels[0].rotation, 0.);
     }
 
     #[test]

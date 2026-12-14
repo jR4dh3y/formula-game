@@ -256,6 +256,22 @@ impl CarSpec {
         self.wheels[0].position.z - self.wheels[2].position.z
     }
 
+    /// Ackermann geometry for a rack angle measured at the front axle centre.
+    /// Both front tyres follow circles about the same point on the rear axle.
+    pub fn wheel_steer(&self, index: usize, rack: f64, speed: f64) -> f64 {
+        if index >= 2 {
+            return 0.;
+        }
+        // At racing speeds tyre slip dominates rolling geometry. Blend to
+        // parallel steer so the loaded outside front retains its slip angle.
+        let geometry = ((30. - speed) / 20.).clamp(0., 1.);
+        if geometry == 0. {
+            return rack;
+        }
+        let (sin, cos) = rack.sin_cos();
+        sin.atan2(cos - geometry * self.wheels[index].position.x / self.wheelbase() * sin)
+    }
+
     /// Model-space z of the centre of gravity.
     pub fn cg_z(&self) -> f64 {
         self.wheels[2].position.z + self.wheelbase() * self.front_weight
@@ -534,6 +550,21 @@ pub(crate) fn test_wheels() -> [WheelSpec; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_has_one_turn_centre_and_mirrors_right_to_left() {
+        let spec = CarSpec::gen22(test_wheels(), 5.4, 1.9);
+        for rack in [-0.36_f64, 0.02, 0.36] {
+            for i in 0..2 {
+                let angle = spec.wheel_steer(i, rack, 0.);
+                let radius = spec.wheels[i].position.x + spec.wheelbase() / angle.tan();
+                assert!((radius - spec.wheelbase() / rack.tan()).abs() < 1e-9);
+                assert_eq!(angle, -spec.wheel_steer(1 - i, -rack, 0.));
+                assert_eq!(spec.wheel_steer(i, 0., 0.), 0.);
+                assert_eq!(spec.wheel_steer(i + 2, rack, 0.), 0.);
+            }
+        }
+    }
 
     #[test]
     fn geometry_tolerates_modern_rig_metadata() {

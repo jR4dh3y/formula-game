@@ -153,6 +153,8 @@ pub(crate) struct BatteryTick {
     pub overtake_available: bool,
     /// Engage overtake mode as soon as it is available.
     pub auto_overtake: bool,
+    /// The offline assist has a lap-long window, with no physical zone exit.
+    pub anywhere: bool,
     pub throttle: f64,
     pub brake: f64,
     pub speed: f64,
@@ -183,6 +185,28 @@ impl Battery {
         (self.energy / spec.capacity).clamp(0.0, 1.0)
     }
 
+    pub fn overtake_ready(&self, available: bool) -> bool {
+        available && !self.overtake_used && self.mode != DeployMode::Overtake
+    }
+
+    /// A legal overtake zone can outlast its energy allowance. The higher
+    /// speed taper stays in effect, but the battery is back on its normal map.
+    pub fn deployment(&self) -> DeployMode {
+        if self.mode == DeployMode::Overtake && self.bonus <= 0. {
+            DeployMode::Normal
+        } else {
+            self.mode
+        }
+    }
+
+    pub(crate) fn reset_overtake_window(&mut self) {
+        self.overtake_used = false;
+        self.bonus = 0.;
+        if self.mode == DeployMode::Overtake {
+            self.mode = DeployMode::Normal;
+        }
+    }
+
     pub fn new_lap(&mut self) {
         self.lap_harvest = 0.0;
     }
@@ -195,6 +219,7 @@ impl Battery {
         let harvest_press = tick.harvest_button && !self.harvest_button;
         self.harvest_button = tick.harvest_button;
         if harvest_press {
+            self.bonus = 0.;
             self.mode = if self.mode == DeployMode::Harvest {
                 DeployMode::Normal
             } else {
@@ -202,22 +227,21 @@ impl Battery {
             };
         }
         if !tick.overtake_available {
-            self.overtake_used = false;
-            if self.mode == DeployMode::Overtake {
-                self.mode = DeployMode::Normal;
-            }
-            self.bonus = 0.0;
+            self.reset_overtake_window();
         }
         // Harvesting is a deliberate choice: automatic overtake waits for it.
-        let engage = tick.overtake_available
-            && !self.overtake_used
-            && (press || tick.auto_overtake && self.mode != DeployMode::Harvest);
+        let engage = self.overtake_ready(tick.overtake_available)
+            && (press
+                || tick.auto_overtake
+                    && tick.driving
+                    && tick.throttle > 0.05
+                    && self.mode != DeployMode::Harvest);
         if engage {
             self.mode = DeployMode::Overtake;
             self.bonus = spec.overtake_energy;
             self.overtake_used = true;
         } else if press {
-            self.mode = match self.mode {
+            self.mode = match self.deployment() {
                 DeployMode::Normal | DeployMode::Harvest => DeployMode::Boost,
                 DeployMode::Boost => DeployMode::Normal,
                 // Overtake runs to the end of its zone.
@@ -258,6 +282,9 @@ impl Battery {
         };
         let from_bonus = (deploy * tick.dt).min(self.bonus);
         self.bonus -= from_bonus;
+        if tick.anywhere && overtake && self.bonus <= 0. {
+            self.mode = DeployMode::Normal;
+        }
         self.energy -= deploy * tick.dt - from_bonus;
         if self.mode == DeployMode::Boost && self.energy <= 1.0 {
             self.mode = DeployMode::Normal;
@@ -312,6 +339,7 @@ mod tests {
             harvest_button: false,
             overtake_available: available,
             auto_overtake: false,
+            anywhere: false,
             throttle,
             brake,
             speed,
@@ -391,12 +419,35 @@ mod tests {
             battery.update(&spec, &tick(i == 0, true, 1.0, 0.0, 70.0));
         }
         assert_eq!(battery.mode, DeployMode::Overtake);
+        assert_eq!(battery.deployment(), DeployMode::Normal);
+        assert!(!battery.overtake_ready(true));
         // Below the reserve, normal deployment is off: only the allowance was spent.
         assert!(
             battery.energy >= before - 1.0,
             "{} < {before}",
             battery.energy
         );
+        battery.update(&spec, &tick(true, true, 1., 0., 70.));
+        assert_eq!(battery.deployment(), DeployMode::Boost);
+        assert!(battery.power > 0.);
+    }
+
+    #[test]
+    fn automatic_overtake_waits_for_drive_power() {
+        let spec = spec();
+        let mut battery = Battery::full(&spec);
+        let mut input = tick(false, true, 0., 1., 50.);
+        input.auto_overtake = true;
+        battery.update(&spec, &input);
+        assert!(battery.overtake_ready(true));
+        input.brake = 0.;
+        input.throttle = 1.;
+        input.driving = false;
+        battery.update(&spec, &input);
+        assert!(battery.overtake_ready(true));
+        input.driving = true;
+        battery.update(&spec, &input);
+        assert_eq!(battery.deployment(), DeployMode::Overtake);
     }
 
     #[test]
@@ -424,6 +475,43 @@ mod tests {
         battery.update(&spec, &tick(false, false, 1.0, 0.0, 70.0));
         battery.update(&spec, &press);
         assert_eq!(battery.mode, DeployMode::Normal);
+    }
+
+    #[test]
+    fn anywhere_releases_boost_after_one_allowance_and_rearms_next_lap() {
+        let spec = spec();
+        let mut battery = Battery::full(&spec);
+        let mut input = tick(false, true, 1., 0., 70.);
+        input.auto_overtake = true;
+        input.anywhere = true;
+        battery.update(&spec, &input);
+        assert_eq!(battery.deployment(), DeployMode::Overtake);
+        for _ in 0..900 {
+            battery.update(&spec, &input);
+        }
+        assert_eq!(battery.mode, DeployMode::Normal);
+        assert!(!battery.overtake_ready(true));
+        input.button = true;
+        battery.update(&spec, &input);
+        assert_eq!(battery.mode, DeployMode::Boost);
+        battery.reset_overtake_window();
+        assert!(battery.overtake_ready(true));
+        assert!(!battery.overtake_ready(false));
+    }
+
+    #[test]
+    fn changing_to_harvest_cannot_reuse_or_spend_the_overtake_bonus() {
+        let spec = spec();
+        let mut battery = Battery::full(&spec);
+        battery.energy *= 0.5;
+        battery.update(&spec, &tick(true, true, 1., 0., 70.));
+        let mut harvest = tick(false, true, 1., 0., 70.);
+        harvest.harvest_button = true;
+        battery.update(&spec, &harvest);
+        assert_eq!(battery.bonus, 0.);
+        assert_eq!(battery.deployment(), DeployMode::Harvest);
+        assert!(!battery.overtake_ready(true));
+        assert!(battery.power < 0.);
     }
 
     #[test]

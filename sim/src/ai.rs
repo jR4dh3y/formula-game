@@ -6,7 +6,23 @@ use crate::track::racing_line::{PerformanceEnvelope, RacingLine};
 use crate::track::{Track, STATION_SPACING};
 use glam::DVec2;
 
+mod f1ce;
+
+/// How computer drivers race.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AiStyle {
+    /// Tactical racer: plans attacks and defences per corner.
+    #[default]
+    Racecraft,
+    /// Championship-era model: braking points at a fixed deceleration,
+    /// short-look-ahead line following and a free-space corridor in traffic.
+    F1ce,
+}
+
 const PLAN_INTERVAL: f64 = 0.25;
+/// Metres beyond the asphalt edge at which an F1CE-style driver counts as
+/// having lost the track.
+const F1CE_LOST: f64 = 4.0;
 /// Maximum lateral distance the tactical offset can move in one second.
 const LANE_CHANGE_RATE: f64 = 2.4;
 
@@ -92,6 +108,9 @@ pub struct AiDriver {
     /// Whole-lap plans at fixed grip steps, most recently used last. The
     /// current plan is blended from the two around the tyres' grip.
     anchors: Vec<Anchor>,
+    style: AiStyle,
+    /// State of the [`AiStyle::F1ce`] controller.
+    f1ce: Option<f1ce::State>,
 }
 
 /// Whole-lap speeds and corners for one driver at one grip step.
@@ -238,6 +257,8 @@ impl AiDriver {
             on_grid: false,
             launch: None,
             anchors: Vec::new(),
+            style: AiStyle::Racecraft,
+            f1ce: None,
         };
         driver.set_plan(profile, tyre_grip(car), car, track);
         driver
@@ -336,7 +357,100 @@ impl AiDriver {
         self.pulled_out = false;
     }
 
+    pub fn style(&self) -> AiStyle {
+        self.style
+    }
+
+    /// Switch how this driver races. The F1CE style plans its lap at full
+    /// pace and applies the driver's skill itself.
+    pub fn set_style(&mut self, style: AiStyle, car: &Car, track: &Track) {
+        if style == self.style {
+            return;
+        }
+        match style {
+            AiStyle::F1ce => {
+                let state = f1ce::State::new(self.profile);
+                let full = DriverProfile {
+                    pace: 1.0,
+                    ..self.profile
+                };
+                self.f1ce = Some(state);
+                self.launch = None;
+                self.intent = Intent::Line;
+                self.set_plan(full, self.planned_grip, car, track);
+            }
+            AiStyle::Racecraft => {
+                if let Some(state) = self.f1ce.take() {
+                    self.set_plan(state.profile(), self.planned_grip, car, track);
+                }
+            }
+        }
+        self.style = style;
+    }
+
+    fn drive_f1ce(&mut self, car: &Car, track: &Track, rivals: &[Rival], dt: f64) -> CarInput {
+        self.on_grid = false;
+        self.plan_timer -= dt;
+        if self.plan_timer <= 0.0 {
+            self.plan_timer += PLAN_INTERVAL;
+            let grip = tyre_grip(car);
+            if (grip - self.planned_grip).abs() > REPLAN_GRIP {
+                self.set_plan(self.profile, grip, car, track);
+            }
+        }
+        // Like the reference's stuck detector, well off the road counts too,
+        // so the race's recovery returns a car that has lost the track.
+        let position = car.track_position;
+        let lost = position.lateral.abs() > track.frame_at(position.s).half_width + F1CE_LOST;
+        self.stuck_timer = if car.speed() < 2.0 || lost {
+            self.stuck_timer + dt
+        } else {
+            0.0
+        };
+        let mut state = self
+            .f1ce
+            .take()
+            .unwrap_or_else(|| f1ce::State::new(self.profile));
+        let s = car.track_position.s;
+        let lane_limit = |deviation: f64| {
+            self.off_line_limit(car, track, &track.racing_line, false, s, deviation)
+        };
+        let mut rng = self.rng.clone();
+        let output = f1ce::drive(
+            &mut state,
+            &mut rng,
+            f1ce::Plan {
+                speed: &self.speed_profile,
+                lane_limit: &lane_limit,
+            },
+            car,
+            track,
+            rivals,
+            dt,
+        );
+        self.rng = rng;
+        self.f1ce = Some(state);
+        self.corner_brake = output.corner_brake;
+        let corner = self.next_corner(track, car.track_position.s);
+        CarInput {
+            drs: match &car.spec.hybrid {
+                None => true,
+                Some(hybrid) => {
+                    use crate::hybrid::DeployMode;
+                    let mode = car.battery.mode;
+                    mode != DeployMode::Overtake
+                        && self.wants_boost(car, hybrid, rivals, corner, track)
+                            != (mode == DeployMode::Boost)
+                }
+            },
+            ..output.input
+        }
+    }
+
     pub fn drive(&mut self, car: &Car, track: &Track, rivals: &[Rival], dt: f64) -> CarInput {
+        if self.style == AiStyle::F1ce {
+            return self.drive_f1ce(car, track, rivals, dt);
+        }
         let s = car.track_position.s;
         let speed = car.speed();
         let corner = self.next_corner(track, s);
@@ -427,14 +541,16 @@ impl AiDriver {
                         // A car that has been held up goes now: waiting in
                         // the tow for the leader to give way never passes.
                         self.pulled_out |= to_brake < 60.0 + speed * 1.2
-                            || target.gap < car.spec.length * 3.0 && closing > 0.3
+                            || closing > 0.3 && target.gap < pull_out_gap(car, closing)
+                            || deploying(car) && closing > -0.2 && target.gap < 20.0
                             || target.gap < car.spec.length * 1.5
                             || self.held_up > self.patience()
                                 && target.gap < car.spec.length * HELD_UP_PULL_OUT;
                         if self.pulled_out {
                             // Alongside, not out on the kerb: one car width
                             // plus margin beside the car being passed.
-                            let beside = target.lateral + side * (car.spec.width + 1.3);
+                            let beside = target.path_at(track, s, s + lookahead)
+                                + side * (car.spec.width + 1.3);
                             // A passing lane is planned for the corner it
                             // attacks; elsewhere its path can be slower than
                             // the straight's racing line. Until the braking
@@ -764,6 +880,20 @@ impl AiDriver {
                 let closing = (speed - rival.speed).max(0.0);
                 let safe_speed =
                     (rival.speed.powi(2) + 2.0 * deceleration * room).sqrt() - closing * 0.7;
+                // While pulling out, allow enough closing speed to use the
+                // opening. Still be able to match the rival within the free
+                // distance if we have to abandon the pass.
+                let safe_speed = if attacking
+                    && self.pulled_out
+                    && !crowded
+                    && !crawling
+                    && room > closing * 0.65
+                {
+                    let closure = (room / PULL_OUT_TIME).min((2. * deceleration * room).sqrt());
+                    safe_speed.max(rival.speed + closure)
+                } else {
+                    safe_speed
+                };
                 target_speed = target_speed.min(safe_speed.max(0.0));
                 // Held back by this car, or reeling it in on its tow.
                 let towing = car.aero.slipstream() > 0.06 && closing > 0.2;
@@ -992,8 +1122,16 @@ impl AiDriver {
         to_brake: f64,
     ) -> Option<f64> {
         let s = car.track_position.s;
-        let half_width = track.frame_at(s + target.gap).half_width;
-        let room = |side: f64| half_width - side * target.lateral;
+        // Judge space where the cars will be level. A flat kink can carry
+        // the leader from one edge to the other before we leave the tow.
+        let at = s + target.gap + target.speed * PULL_OUT_TIME;
+        let half_width = track.frame_at(at).half_width;
+        let future = target.path_at(track, s, at);
+        let room = |side: f64| {
+            let exit = at + target.speed * 1.25;
+            (half_width - side * future)
+                .min(track.frame_at(exit).half_width - side * target.path_at(track, s, exit))
+        };
         let first = if to_brake < 250.0 + car.speed() * 2.0
             || (room(corner.inside) - room(-corner.inside)).abs() < car.spec.width
         {
@@ -1004,15 +1142,12 @@ impl AiDriver {
             -1.0
         };
         [first, -first].into_iter().find(|&side| {
-            let lane = self.lane_at(track, side, s + car.speed() * 0.5);
-            // The lane, or alongside the target if that is further out, must
-            // fit on the road and be free of other cars.
-            let beside = target.lateral + side * (car.spec.width + 1.3);
-            let limit = (half_width - 1.4).max(0.0);
-            (lane - target.lateral) * side > car.spec.width + 0.7
-                && beside * side <= limit + 0.2
-                && self.lane_is_clear(car, track, rivals, side)
-                && lane_is_free(car, rivals, target, beside)
+            let beside = future + side * (car.spec.width + 1.3);
+            // An existing overlap is not an invitation to cross their nose.
+            let separated = (car.track_position.lateral - target.lateral) * side;
+            (target.gap > car.spec.length + 0.5 || separated > car.spec.width)
+                && room(side) >= car.spec.width + 2.5
+                && passing_corridor_free(car, track, rivals, target, beside, at)
         })
     }
 
@@ -1059,11 +1194,12 @@ impl AiDriver {
             self.moved_for_corner = None;
         }
         let to_brake = track.delta(s, corner.brake_s).rem_euclid(track.length);
-        // A packed braking zone has no free lane for an attacking or defensive
-        // swerve. Hold position until the pack spreads, then resume racing.
-        // On the straight before it a clear lane is still worth taking.
-        let braking_zone = to_brake < 120.0 + car.speed() || to_brake > track.length * 0.5;
-        if in_pack(car, rivals) && braking_zone {
+        // A train may leave an entire lane open. Freeze new moves only
+        // once there is too little time to pull out before the braking zone.
+        let packed = in_pack(car, rivals);
+        let braking_zone =
+            to_brake < 40.0 + car.speed() * PULL_OUT_TIME || to_brake > track.length * 0.5;
+        if packed && braking_zone {
             self.mistake = 0.0;
             return;
         }
@@ -1112,7 +1248,7 @@ impl AiDriver {
                     // move has failed, so tuck back in now rather than lose
                     // the slipstream all the way to the braking zone.
                     let fading =
-                        self.pulled_out && closing < -0.3 && target.gap > car.spec.length * 1.2;
+                        self.pulled_out && closing < -0.3 && target.gap > car.spec.length + 2.5;
                     if no_overlap && to_brake < decision && to_brake < track.length * 0.5 {
                         self.intent = Intent::Line;
                     } else if fading {
@@ -1130,10 +1266,10 @@ impl AiDriver {
                         // The car ahead has moved over onto our side (its line
                         // swings across the straight): switch to the side
                         // that has opened, while we are still behind it.
-                        let limit = (track.frame_at(s + target.gap).half_width - 1.4).max(0.0);
-                        let beside = target.lateral + side * (car.spec.width + 1.3);
-                        let behind = target.gap > car.spec.length * 0.9;
-                        if behind && beside * side > limit + 0.2 {
+                        let at = s + target.gap + target.speed * PULL_OUT_TIME;
+                        let room =
+                            track.frame_at(at).half_width - side * target.path_at(track, s, at);
+                        if target.gap > car.spec.length + 0.5 && room < car.spec.width + 2.1 {
                             if let Some(other) =
                                 self.attack_side(car, track, rivals, target, corner, to_brake)
                             {
@@ -1165,13 +1301,14 @@ impl AiDriver {
                     let closing = car.speed() - target.speed;
                     let towed = car.aero.slipstream() > 0.06;
                     let keen = 0.35 + self.profile.aggression * 0.5;
-                    let in_range = target.gap < 12.0 + keen * 20.0;
+                    let in_range =
+                        target.gap < (12.0 + keen * 20.0).max(pull_out_gap(car, closing));
                     // Before a braking zone, line up a move when catching or
                     // towed; on a straight, pull out of a strong tow to pass.
                     let straight_pass =
                         (towed || car.drs.flap > 0.5 || track.passing_lines.is_some())
-                            && closing > 0.5
-                            && target.gap < 22.0;
+                            && closing > 0.5;
+                    let powered_run = deploying(car) && closing > -0.2 && target.gap < 24.0;
                     // Stuck behind it, on the straight or into a corner: go
                     // and pass rather than wait for the leader to give way.
                     // Only set up before the braking zone: a move started at
@@ -1185,6 +1322,7 @@ impl AiDriver {
                     let within_reach =
                         target.gap < car.spec.length * HELD_UP_ATTACK + closing.max(0.0) * 2.0;
                     if in_range && (corner_close && (towed || closing > 1.5) || straight_pass)
+                        || powered_run && before_braking
                         || within_reach && held_up
                     {
                         if let Some(side) =
@@ -1211,7 +1349,8 @@ impl AiDriver {
                         && to_brake < DEFEND_RUN_DISTANCE
                         && chaser.gap > -14.0
                         && in_tow;
-                    if (corner_close || run_on_us)
+                    if !packed
+                        && (corner_close || run_on_us)
                         && threat
                         && self.profile.aggression > 0.25
                         && self.lane_is_clear(car, track, rivals, corner.inside)
@@ -1266,9 +1405,32 @@ fn signed_curvature(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     }
 }
 
-/// Whether the passing lane at `lateral` is worth pulling into: no other car
-/// in it ahead within range, which would just hold us up there instead, and
-/// no faster car coming up behind in it that we would pull out in front of.
+/// Time to build a lateral offset at racing speed.
+const PULL_OUT_TIME: f64 = 1.2;
+
+impl Rival {
+    fn path_at(&self, track: &Track, s: f64, at: f64) -> f64 {
+        let line = &track.racing_line;
+        let deviation = self.lateral - line.lateral_at(s + self.gap);
+        if deviation.abs() < 1.5 {
+            line.lateral_at(at) + deviation
+        } else {
+            self.lateral
+        }
+    }
+}
+
+fn deploying(car: &Car) -> bool {
+    use crate::hybrid::DeployMode;
+    matches!(car.battery.mode, DeployMode::Boost | DeployMode::Overtake)
+        && (car.battery.bonus > 0. || car.battery.energy > 0.)
+}
+
+fn pull_out_gap(car: &Car, closing: f64) -> f64 {
+    let transition = (car.spec.width + 0.7) / LANE_CHANGE_RATE + 0.7;
+    (car.spec.length + 2. + closing * transition).clamp(car.spec.length * 3., HELD_UP_RANGE)
+}
+
 /// Battery share the AI keeps back rather than boost with.
 const BOOST_RESERVE: f64 = 0.35;
 
@@ -1283,20 +1445,33 @@ fn pedals(error: f64) -> (f64, f64) {
     }
 }
 
-fn lane_is_free(car: &Car, rivals: &[Rival], target: &Rival, lateral: f64) -> bool {
-    let speed = car.speed();
+/// Check the actual path beside the target, not a fixed corner lane.
+fn passing_corridor_free(
+    car: &Car,
+    track: &Track,
+    rivals: &[Rival],
+    target: &Rival,
+    beside: f64,
+    at: f64,
+) -> bool {
+    let from = car.track_position.lateral;
+    let horizon = ((beside - from).abs() / LANE_CHANGE_RATE).max(MIRROR_HORIZON);
     !rivals.iter().any(|rival| {
-        if (rival.lateral - lateral).abs() > car.spec.width + 0.8
-            || rival.position == target.position
-        {
+        // Speed control still holds us behind the target until we clear it.
+        if std::ptr::eq(rival, target) {
             return false;
         }
-        if rival.gap > 0.0 {
-            rival.gap < HELD_UP_RANGE
-        } else {
-            let closing = (rival.speed - speed).max(0.0);
-            rival.gap > -(car.spec.length + 2.0 + closing * MIRROR_HORIZON)
+        let future = rival.path_at(track, car.track_position.s, at);
+        let clearance = car.spec.width + 0.8;
+        if (future - beside).abs() < clearance && (0.0..HELD_UP_RANGE).contains(&rival.gap) {
+            return true;
         }
+        let predicted = rival.gap + (rival.speed - car.speed()) * horizon;
+        let danger = car.spec.length + 2.;
+        rival.gap.min(predicted) < danger
+            && rival.gap.max(predicted) > -danger
+            && rival.lateral.min(future) < from.max(beside) + clearance
+            && rival.lateral.max(future) > from.min(beside) - clearance
     })
 }
 
@@ -1572,6 +1747,64 @@ mod tests {
     }
 
     #[test]
+    fn powered_car_uses_clear_outside_but_checks_mirrors_in_a_train() {
+        use crate::hybrid::DeployMode;
+        let track = crate::track::stadium(1500., 60., vec![]);
+        let s = 600.;
+        let frame = track.frame_at(s);
+        let mut car = Car::new(
+            Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9)),
+            Setup::default(),
+            Assists::default(),
+            &track,
+            frame.point_at(0.),
+            frame.tangent.x.atan2(frame.tangent.y),
+        );
+        car.velocity = car.forward() * 76.;
+        car.powertrain.gear = 8;
+        let corner = CornerPlan {
+            brake_s: s + 180.,
+            apex_s: s + 330.,
+            inside: 1.,
+            apex_speed: 33.,
+            passing: true,
+        };
+        let rival = |gap, lateral, speed| Rival {
+            gap,
+            lateral,
+            speed,
+            position: DVec2::new(gap, lateral),
+        };
+        // The lead car covers the inside. We're matching the car ahead,
+        // with power ready, and can pull out to the right before braking.
+        let train = [rival(12., 0., 76.), rival(19., 3.2, 76.)];
+        for mode in [DeployMode::Overtake, DeployMode::Boost] {
+            car.battery.mode = mode;
+            let mut driver = AiDriver::new(
+                DriverProfile {
+                    pace: 0.9,
+                    aggression: 0.,
+                    consistency: 1.,
+                },
+                &car,
+                &track,
+                7,
+            );
+            let blocked = [train[0], train[1], rival(-15., -3., 84.)];
+            driver.replan(&car, &track, &blocked, Some(corner));
+            assert_eq!(driver.intent, Intent::Line);
+            driver.replan(&car, &track, &train, Some(corner));
+            assert_eq!(
+                driver.intent,
+                Intent::Attack {
+                    side: -1.,
+                    apex_s: corner.apex_s
+                }
+            );
+        }
+    }
+
+    #[test]
     fn lane_clearance_covers_the_full_lateral_transition() {
         let track = oval_track();
         let (driver, mut car) = driver_and_car(&track);
@@ -1667,6 +1900,62 @@ mod tests {
             "only {distance} m in a minute"
         );
         assert!(worst_lateral < 6.5, "left the track: {worst_lateral} m");
+    }
+
+    /// Distance covered in `seconds` and the worst lateral excursion.
+    fn f1ce_run(seconds: f64) -> (f64, f64, Track) {
+        let track = oval_track();
+        let (mut driver, mut car) = driver_and_car(&track);
+        driver.set_style(AiStyle::F1ce, &car, &track);
+        let dt = 1.0 / 360.0;
+        let mut distance = 0.0;
+        let mut previous = car.track_position.s;
+        let mut worst: f64 = 0.0;
+        for tick in 0..(seconds / dt) as usize {
+            let input = driver.drive(&car, &track, &[], dt);
+            if std::env::var("AI_PROBE").is_ok() && tick % 180 == 0 {
+                println!(
+                    "t={:.1} s={:.0} v={:.1} thr={:.2} brk={:.2} steer={:.2} lat={:.2}",
+                    tick as f64 * dt,
+                    car.track_position.s,
+                    car.speed(),
+                    input.throttle,
+                    input.brake,
+                    input.steer,
+                    car.track_position.lateral
+                );
+            }
+            car.step(&input, &track, dt);
+            distance += track.delta(previous, car.track_position.s);
+            previous = car.track_position.s;
+            if distance > 50.0 {
+                worst = worst.max(car.track_position.lateral.abs());
+            }
+        }
+        (distance, worst, track)
+    }
+
+    #[test]
+    fn f1ce_style_laps_the_oval_on_the_asphalt() {
+        let (distance, worst, track) = f1ce_run(60.0);
+        assert!(
+            distance > track.length * 2.0,
+            "only {distance} m in a minute"
+        );
+        assert!(worst < 6.5, "left the track: {worst} m");
+    }
+
+    #[test]
+    fn f1ce_style_survives_a_snapshot_round_trip() {
+        let track = oval_track();
+        let (mut driver, car) = driver_and_car(&track);
+        driver.set_style(AiStyle::F1ce, &car, &track);
+        let state = driver.snapshot();
+        let (mut other, _) = driver_and_car(&track);
+        other.restore(&state, &car, &track);
+        assert_eq!(other.style(), AiStyle::F1ce);
+        assert_eq!(other.f1ce, driver.f1ce);
+        assert_eq!(other.speed_profile, driver.speed_profile);
     }
 }
 
@@ -1801,6 +2090,10 @@ pub struct AiState {
     pulled_out: bool,
     #[serde(with = "crate::exact")]
     planned_grip: f64,
+    #[serde(default)]
+    style: AiStyle,
+    #[serde(default, with = "crate::exact")]
+    f1ce: Option<f1ce::State>,
 }
 impl AiDriver {
     pub fn snapshot(&self) -> AiState {
@@ -1819,6 +2112,8 @@ impl AiDriver {
             held_up: self.held_up,
             pulled_out: self.pulled_out,
             planned_grip: self.planned_grip,
+            style: self.style,
+            f1ce: self.f1ce.clone(),
         }
     }
     pub fn restore(&mut self, state: &AiState, car: &Car, track: &Track) {
@@ -1847,5 +2142,7 @@ impl AiDriver {
         self.moved_for_corner = state.moved_for_corner;
         self.held_up = state.held_up;
         self.pulled_out = state.pulled_out;
+        self.style = state.style;
+        self.f1ce = state.f1ce.clone();
     }
 }
