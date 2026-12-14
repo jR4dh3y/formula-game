@@ -25,6 +25,7 @@ fn rendered_responsive_settings() {
         session.screen = Screen::Main;
         session.paused = true;
     }
+    app.world_mut().resource_mut::<Frontend>().race_started = false;
     let proof = Proof::default();
     let done = proof.done.clone();
     app.insert_resource(proof).add_systems(
@@ -376,18 +377,31 @@ fn drive(
         step if step == Tab::ALL.len() + 2 => {
             session.screen = Screen::Paused;
             frontend.race_started = true;
-            snapshot(&mut commands, &mut proof, "paused-settings");
             proof.step = Tab::ALL.len() + 3;
             proof.ticks = 0;
         }
         step if step == Tab::ALL.len() + 3 => {
-            session.screen = Screen::CameraEditor;
+            let back = frontend.widgets["back-to-menu"];
+            assert!(rect.contains_rect(back), "main menu outside viewport");
+            assert!(
+                back.intersects(egui::Rect::from_x_y_ranges(
+                    rect.x_range(),
+                    frontend.widgets["start"].y_range()
+                )),
+                "pause actions wrapped"
+            );
+            snapshot(&mut commands, &mut proof, "paused-settings");
             proof.step = Tab::ALL.len() + 4;
             proof.ticks = 0;
         }
         step if step == Tab::ALL.len() + 4 => {
-            snapshot(&mut commands, &mut proof, "camera-editor");
+            session.screen = Screen::CameraEditor;
             proof.step = Tab::ALL.len() + 5;
+            proof.ticks = 0;
+        }
+        step if step == Tab::ALL.len() + 5 => {
+            snapshot(&mut commands, &mut proof, "camera-editor");
+            proof.step = Tab::ALL.len() + 6;
             proof.ticks = 0;
         }
         _ if proof.captures.load(Ordering::SeqCst) == proof.requested => {

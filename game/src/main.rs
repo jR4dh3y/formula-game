@@ -378,6 +378,11 @@ fn pause_on_focus_loss(
             && options.frames.is_none()
             && options.benchmark.is_none()
             && session.screen == menu::Screen::Racing
+            && session.race.phase != racecraft_sim::Phase::Finished
+            && session.race.entrants[session.player]
+                .timing
+                .finish_time
+                .is_none()
         {
             session.screen = menu::Screen::Paused;
             session.paused = true;

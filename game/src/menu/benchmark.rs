@@ -156,7 +156,6 @@ pub(super) fn panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2
 }
 
 fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, available: bool) {
-    section(ui, "Run benchmark");
     ui.label(format!(
         "{} cars · 20 seconds · fixed field, no contact.",
         frontend.draft.opponents + 1
@@ -180,7 +179,10 @@ fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, avail
         }
     }
     if !available {
-        ui.label(RichText::new("Choose an available circuit and car in Game play.").color(DIM));
+        ui.label(
+            RichText::new("Check Race setup and Team & driver for an available circuit and car.")
+                .color(DIM),
+        );
     }
     if let Some(message) = &frontend.benchmark.message {
         ui.add_space(6.);
@@ -231,9 +233,6 @@ fn setup_panel(ui: &mut egui::Ui, frontend: &Frontend, size: egui::Vec2) {
         });
     ui.add_space(8.);
     ui.label("VSync is disabled during the run. Six screenshots are captured after timing.");
-    ui.label(
-        "Choose the circuit and car in Game play, the view in Camera, and image quality in Graphics.",
-    );
 }
 
 #[derive(Deserialize)]

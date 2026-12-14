@@ -606,7 +606,7 @@ fn menu_click(
 ) {
     use bevy_egui::egui::{Event, Modifiers, PointerButton};
     let control = if !frontend.widgets.contains_key(name)
-        && matches!(name, "Driving assistance" | "Track" | "Interface")
+        && matches!(name, "Driver assists" | "Race setup" | "Race HUD")
     {
         probe.navigation = Some(name.into());
         "settings-navigation"
@@ -744,7 +744,7 @@ fn menu_probe(
                     .any(|c| c.id == track && c.unavailable.is_none()));
             }
             menu_snapshot(&mut commands, &mut probe, "main-menu");
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 1;
             probe.ticks = 0;
         }
@@ -762,14 +762,14 @@ fn menu_probe(
             assert_eq!(frontend.corner_braking, 1.);
             assert!(frontend.aids.automatic_gears);
             menu_snapshot(&mut commands, &mut probe, "driving-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 3;
             probe.ticks = 0;
         }
         3 if probe.ticks > 12 => {
             assert!(frontend.tab == menu::Tab::Track);
             choose_menu_case(&mut frontend, probe.case);
-            menu_click(&mut probe, &mut inputs, &frontend, "Interface");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race HUD");
             probe.stage = 14;
             probe.ticks = 0;
         }
@@ -798,7 +798,7 @@ fn menu_probe(
             if probe.case == 0 {
                 menu_snapshot(&mut commands, &mut probe, "hud-settings");
             }
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 17;
             probe.ticks = 0;
         }
@@ -872,7 +872,7 @@ fn menu_probe(
         7 if probe.ticks > 12 => {
             assert_eq!(session.screen, menu::Screen::Paused);
             assert!(session.paused);
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 8;
             probe.ticks = 0;
         }
@@ -893,7 +893,7 @@ fn menu_probe(
             assert_eq!(session.corner_braking, 0.);
             assert!(!session.show_racing_line);
             menu_snapshot(&mut commands, &mut probe, "pause-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 11;
             probe.ticks = 0;
         }

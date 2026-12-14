@@ -3,9 +3,9 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import time
+from pathlib import Path
 
 
 def competitors(excluded=()):
@@ -23,22 +23,25 @@ def competitors(excluded=()):
 
 
 def video(preset, enabled):
-    value = dict(anti_alias='Taa', sharpening=0, shadow_resolution=2048, shadow_cascades=2,
-                 shadow_distance=70, shadow_filter='Soft', contact_shadows=True,
-                 ambient_occlusion='Off', sky='Medium', texture='Half', ai_detail='Medium',
-                 tonemapping='AcesFitted', exposure=0, saturation=1.05, contrast=1.01,
-                 temperature=0, bloom=.08, vignette=0, chromatic_aberration=0, motion_blur=.18,
-                 depth_of_field=False, bokeh=False, focus_distance=30, haze=.018, effects='High',
-                 surface_detail=True, cinematic_lighting=True, camera_motion=True,
-                 mirrors=True)
+    value = {'anti_alias': 'Taa', 'sharpening': .18, 'shadow_resolution': 2048, 'shadow_cascades': 4,
+                 'shadow_distance': 320, 'shadow_filter': 'Soft', 'contact_shadows': True,
+                 'ambient_occlusion': 'Medium', 'sky': 'High', 'texture': 'Half', 'ai_detail': 'Medium',
+                 'tonemapping': 'AcesFitted', 'exposure': 0, 'saturation': 1.035, 'contrast': 1.018,
+                 'temperature': 0, 'bloom': 0, 'vignette': 0, 'chromatic_aberration': 0, 'motion_blur': .24,
+                 'depth_of_field': False, 'bokeh': False, 'focus_distance': 30, 'haze': .105, 'effects': 'High',
+                 'surface_detail': True, 'cinematic_lighting': True, 'camera_motion': True,
+                 'mirrors': True}
     if preset == 'low':
-        value.update(anti_alias='Fxaa', shadow_resolution=1024, shadow_cascades=2,
-                     shadow_distance=90, shadow_filter='Hard', contact_shadows=False,
+        value.update(anti_alias='Fxaa', sky='Medium', sharpening=0, ambient_occlusion='Off', shadow_resolution=1024, shadow_cascades=2,
+                     shadow_distance=120, shadow_filter='Hard', contact_shadows=False,
                      texture='Quarter', ai_detail='Low', saturation=1, contrast=1,
                      haze=0, effects='Off', surface_detail=False, cinematic_lighting=False,
                      camera_motion=False, mirrors=False, bloom=0, motion_blur=0)
+    if preset == 'medium':
+        value.update(shadow_distance=240, contact_shadows=False, ambient_occlusion='Off',
+                     effects='Low', motion_blur=.17)
     if preset == 'ultra':
-        value.update(shadow_resolution=4096, shadow_cascades=4, shadow_distance=90,
+        value.update(effects='Ultra', shadow_resolution=4096, shadow_cascades=4, shadow_distance=480,
                      ambient_occlusion='High', sky='High', ai_detail='High')
     if not enabled:
         value.update(saturation=1, contrast=1, bloom=0, haze=0, motion_blur=0,
@@ -70,7 +73,7 @@ def run(args, name, command, settings, extra=None):
             while child.poll() is None:
                 contamination.extend(competitors((child.pid,)))
                 reading = subprocess.run(['nvidia-smi', '--query-gpu=memory.used,utilization.gpu', '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True).stdout.strip()
-                memory.append(dict(monotonic=time.monotonic(), reading=reading))
+                memory.append({'monotonic': time.monotonic(), 'reading': reading})
                 time.sleep(2)
         finally:
             if child.poll() is None:
@@ -80,7 +83,7 @@ def run(args, name, command, settings, extra=None):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
-    (args.output / f'{name}-runtime.json').write_text(json.dumps(dict(contamination=contamination, gpu_samples=memory), indent=2))
+    (args.output / f'{name}-runtime.json').write_text(json.dumps({'contamination': contamination, 'gpu_samples': memory}, indent=2))
     if child.returncode:
         raise RuntimeError(f'{name} exited {child.returncode}; read its log')
     if contamination:
@@ -114,14 +117,14 @@ def main():
         for preset in ('high', 'low', 'ultra'):
             for enabled in (False, True):
                 name = f'{"after" if enabled else "before"}-{preset}'
-                run(args, name, [str(args.replay_binary.resolve()), '--exact', 'visual_review::scripted_captures', '--ignored', '--nocapture'], video(preset, enabled), dict(F1_TEST_ASSETS=assets, F1_TEST_OUTPUT=str((args.output / name).resolve()), F1_REVIEW_PRESET=preset, F1_DETERMINISTIC='1'))
+                run(args, name, [str(args.replay_binary.resolve()), '--exact', 'visual_review::scripted_captures', '--ignored', '--nocapture'], video(preset, enabled), {'F1_TEST_ASSETS': assets, 'F1_TEST_OUTPUT': str((args.output / name).resolve()), 'F1_REVIEW_PRESET': preset, 'F1_DETERMINISTIC': '1'})
     else:
         presets = ('high', 'low') if args.mode == 'perf' else ('ultra',) if args.mode == 'ultra' else ('high',)
         for preset in presets:
             for enabled in ((False, True) if args.mode == 'perf' else (True,)):
                 for repeat in ((1, 2) if args.mode == 'perf' else (1,)):
                     name = f'{args.mode}-{preset}-{"on" if enabled else "off"}-{repeat}'
-                    extra = dict(F1_PROFILE='1', F1_VISUAL_TRACE=str((args.output / f'{name}-frames.jsonl').resolve())) if args.mode == 'profile' else {}
+                    extra = {'F1_PROFILE': '1', 'F1_VISUAL_TRACE': str((args.output / f'{name}-frames.jsonl').resolve())} if args.mode == 'profile' else {}
                     command = [str(args.binary), '--assets', assets, '--camera', 'chase', '--size', '1920x1080', '--graphics', preset, '--mute', '--benchmark', str((args.output / name).resolve()), '--benchmark-seed', '24301']
                     run(args, name, command, video(preset, enabled), extra)
 

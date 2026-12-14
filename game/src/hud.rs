@@ -1,6 +1,7 @@
 //! Race HUD drawn through egui in Bevy.
 
 mod instruments;
+pub(crate) use instruments::{energy_example, progress};
 #[cfg(test)]
 mod proof;
 mod telemetry;

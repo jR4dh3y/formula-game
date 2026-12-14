@@ -20,7 +20,7 @@ struct Proof {
 fn rendered_timing_and_pass_states() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
     let size = std::env::var("F1_TEST_SIZE").unwrap_or_else(|_| "1920x1080".into());
-    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen22".into());
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
     let team = std::env::var("F1_TEST_TEAM").unwrap_or_default();
     let options = Options::parse(
         [
@@ -54,7 +54,7 @@ fn rendered_timing_and_pass_states() {
     app.insert_resource(proof)
         .add_systems(Update, fixture.after(crate::camera::update));
     assert!(app.run().is_success());
-    assert_eq!(completed.load(Ordering::SeqCst), 5);
+    assert_eq!(completed.load(Ordering::SeqCst), 7);
 }
 
 fn fixture(
@@ -86,8 +86,10 @@ fn fixture(
         entrant.car.velocity = glam::DVec2::Y * 61.1;
         entrant.car.powertrain.rpm = 10820.;
         entrant.car.powertrain.gear = 5;
-        // DRS earned: the digital frame shows the armed lamp.
+        // Earned overtake in Normal, before the player presses the button.
         entrant.car.drs.available = true;
+        entrant.car.battery.energy *= 0.72;
+        entrant.car.battery.power = 185_000.;
         // Replace the pre-grid averages with this paused fixture's readings.
         session.telemetry.speed = Default::default();
         session.telemetry.rpm = Default::default();
@@ -137,12 +139,27 @@ fn fixture(
             time: 108.432,
         });
     }
+    if matches!(proof.frame, 36 | 48) {
+        let car = &mut session.race.entrants[player].car;
+        if let Some(spec) = car.spec.hybrid.as_ref() {
+            car.battery.mode = if proof.frame == 36 {
+                car.battery.bonus = spec.overtake_energy * 0.62;
+                racecraft_sim::hybrid::DeployMode::Overtake
+            } else {
+                car.battery.bonus = 0.;
+                car.drs.available = false;
+                racecraft_sim::hybrid::DeployMode::Boost
+            };
+            car.battery.power = 350_000.;
+        }
+    }
     if proof.frame == 60 {
         frontend.display.layout = Layout::Gauges;
         let car = &mut session.race.entrants[player].car;
         if car.spec.hybrid.is_some() {
             car.battery.mode = racecraft_sim::hybrid::DeployMode::Harvest;
             car.drs.available = false;
+            car.battery.power = -95_000.;
         } else {
             car.drs.flap = 1.0;
         }
@@ -167,16 +184,23 @@ fn fixture(
             hold: 1.,
         };
     }
-    if matches!(proof.frame, 30 | 75) {
-        if session.race.entrants[player].car.spec.hybrid.is_some() {
+    if matches!(proof.frame, 30 | 43 | 55 | 75) {
+        if let Some(hybrid) = &session.race.entrants[player].car.spec.hybrid {
             let lamp = instruments::EnergyLamp::of(&session).unwrap();
-            if proof.frame == 30 {
-                assert!(lamp.overtake_ready);
-            } else {
-                assert_eq!(lamp.mode, racecraft_sim::hybrid::DeployMode::Harvest);
-            }
+            use racecraft_sim::hybrid::DeployMode;
+            let expected = match proof.frame {
+                30 => DeployMode::Normal,
+                43 => DeployMode::Overtake,
+                55 => DeployMode::Boost,
+                _ => DeployMode::Harvest,
+            };
+            assert_eq!(lamp.mode, expected);
+            assert_eq!(
+                lamp.charge,
+                session.race.entrants[player].car.battery.charge(hybrid) as f32
+            );
         } else {
-            let expected = if proof.frame == 30 {
+            let expected = if proof.frame < 60 {
                 instruments::DrsLamp::Ready
             } else {
                 instruments::DrsLamp::Open
@@ -199,10 +223,12 @@ fn fixture(
     }
     let name = match proof.frame {
         30 => "timing-gained-digital",
+        43 => "energy-overtake",
+        55 => "energy-boost",
         75 => "timing-lost-analog",
         105 => "timing-first-lap",
         120 => "timing-finished",
-        135..=210 if proof.completed.load(Ordering::SeqCst) == 5 => {
+        135..=210 if proof.completed.load(Ordering::SeqCst) == 7 => {
             exit.write(bevy::app::AppExit::Success);
             return;
         }
