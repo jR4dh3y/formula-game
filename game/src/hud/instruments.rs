@@ -112,36 +112,10 @@ pub(super) fn power_lamp(
     text: f32,
     session: &Session,
 ) {
-    let car = &session.race.entrants[session.player].car;
-    if !car.spec.aero.has_drs() && car.spec.hybrid.is_none() && car.spec.steer_lock > 0.5 {
-        // Road cars in drift mode: the handbrake, lit while held.
-        handbrake_lamp(hud, style, rect, text, session.controls.handbrake);
-        return;
-    }
     match EnergyLamp::of(session) {
         Some(lamp) => energy_lamp(hud, style, rect, text, lamp),
         None => drs_lamp(hud, style, rect, text, DrsLamp::of(session)),
     }
-}
-
-fn handbrake_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, held: bool) {
-    let radius = rect.height() * 0.22;
-    let (x, y, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
-    let red = Color::from_rgb(225, 40, 40);
-    let (fill, ink) = if held {
-        (red, Color::WHITE)
-    } else {
-        (Color::from_rgb(20, 22, 23), Color::from_gray(110))
-    };
-    hud.fill_round(x, y, w, h, radius, fill);
-    hud.text_mid(
-        &style.bold,
-        text * 0.75,
-        (rect.center().x, rect.center().y),
-        Align::Center,
-        ink,
-        "HANDBRAKE",
-    );
 }
 
 /// Battery charge as a fill, coloured by deploy mode, outlined when overtake
@@ -168,13 +142,17 @@ fn energy_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, lamp: E
     } else if lamp.straight_mode > 0.5 {
         hud.stroke_round(x, y, w, h, radius, edge, STRAIGHT_CYAN);
     }
+    let label = lamp.label();
+    let size = text * 0.8;
+    let fit =
+        ((w - 2. * edge - 8.) / hud.text_width(&style.bold, size, &label).max(1.)).clamp(0., 1.);
     hud.text_mid(
         &style.bold,
-        text * 0.8,
+        size * fit,
         (rect.center().x, rect.center().y),
         Align::Center,
         Color::WHITE,
-        &lamp.label(),
+        &label,
     );
 }
 
@@ -195,7 +173,9 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let pad = 14.0 * scale;
     let gap = 10.0 * scale;
     let dash_w = 508.0 * scale;
-    let led_h = 34.0 * scale;
+    let wheel_lights =
+        session.camera.mode == crate::camera::Mode::Cockpit && !session.rig.driver_poses.is_empty();
+    let led_h = if wheel_lights { 0. } else { 34.0 * scale };
     let main_h = 78.0 * scale;
     let lower_h = 46.0 * scale;
     let dash_h = pad + led_h + gap + main_h + gap + lower_h + 48.0 * scale;
@@ -224,57 +204,58 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let inner_x = px + pad;
     let inner_w = dash_w - pad * 2.0;
 
-    let engine = &car.spec.engine;
-    let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
-        / (engine.rev_limit - engine.idle_rpm))
-        .clamp(0.0, 1.0) as f32;
-    // Shift lights: green, red, then blue at the optimum change point.
-    let led_y = py + pad;
-    hud.fill_round(inner_x, led_y, inner_w, led_h, led_h * 0.5, WELL);
-    hud.stroke_round(
-        inner_x,
-        led_y,
-        inner_w,
-        led_h,
-        led_h * 0.5,
-        1.0 * scale,
-        WELL_RIM,
-    );
-    let lights = 15;
-    let led_pitch = (inner_w - led_h) / (lights - 1) as f32;
-    let flash = car.powertrain.limiter && (race.time * 12.0).sin() > 0.0;
-    for light in 0..lights {
-        let threshold = 0.55 + 0.45 * light as f32 / lights as f32;
-        let lit = rpm_fraction >= threshold;
-        let color = if light < 5 {
-            GREEN
-        } else if light < 10 {
-            ACCENT
-        } else {
-            BLUE
-        };
-        let color = if flash {
-            BLUE
-        } else if lit {
-            color
-        } else {
-            Color::from_rgb(80, 83, 69)
-        };
-        let centre = (
-            inner_x + led_h * 0.5 + light as f32 * led_pitch,
-            led_y + led_h * 0.5,
+    if !wheel_lights {
+        let engine = &car.spec.engine;
+        let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
+            / (engine.rev_limit - engine.idle_rpm))
+            .clamp(0.0, 1.0) as f32;
+        // Shift lights: green, red, then blue at the optimum change point.
+        let led_y = py + pad;
+        hud.fill_round(inner_x, led_y, inner_w, led_h, led_h * 0.5, WELL);
+        hud.stroke_round(
+            inner_x,
+            led_y,
+            inner_w,
+            led_h,
+            led_h * 0.5,
+            1.0 * scale,
+            WELL_RIM,
         );
-        hud.circle(centre, 12.0 * scale, Color::BLACK);
-        hud.disc(centre, 10.5 * scale, color, color.gamma_multiply(0.35));
-        // Lens highlight.
-        hud.circle(
-            (centre.0 - 3.0 * scale, centre.1 - 3.5 * scale),
-            3.0 * scale,
-            rgba(1.0, 1.0, 1.0, if flash || lit { 0.45 } else { 0.08 }),
-        );
+        let lights = 15;
+        let led_pitch = (inner_w - led_h) / (lights - 1) as f32;
+        let flash = car.powertrain.limiter && (race.time * 12.0).sin() > 0.0;
+        for light in 0..lights {
+            let threshold = 0.55 + 0.45 * light as f32 / lights as f32;
+            let lit = rpm_fraction >= threshold;
+            let color = if light < 5 {
+                GREEN
+            } else if light < 10 {
+                ACCENT
+            } else {
+                BLUE
+            };
+            let color = if flash {
+                BLUE
+            } else if lit {
+                color
+            } else {
+                Color::from_rgb(80, 83, 69)
+            };
+            let centre = (
+                inner_x + led_h * 0.5 + light as f32 * led_pitch,
+                led_y + led_h * 0.5,
+            );
+            hud.circle(centre, 12.0 * scale, Color::BLACK);
+            hud.disc(centre, 10.5 * scale, color, color.gamma_multiply(0.35));
+            // Lens highlight.
+            hud.circle(
+                (centre.0 - 3.0 * scale, centre.1 - 3.5 * scale),
+                3.0 * scale,
+                rgba(1.0, 1.0, 1.0, if flash || lit { 0.45 } else { 0.08 }),
+            );
+        }
     }
-
-    let main_y = led_y + led_h + gap;
+    let main_y = py + pad + led_h + gap;
     let gear_w = 92.0 * scale;
     let side_w = (inner_w - gear_w - gap * 2.0) * 0.5;
     let gear_x = inner_x + side_w + gap;

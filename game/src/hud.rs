@@ -255,16 +255,6 @@ pub fn update(
             frontend.display,
             time.delta_secs(),
         );
-    } else if !session.ready && session.screen == crate::menu::Screen::Racing {
-        // Menus and lobbies show their own loading state.
-        hud.text(
-            &style.bold,
-            32.0,
-            (hud.width() * 0.5, hud.height() * 0.45),
-            Align::Center,
-            WHITE,
-            "LOADING TRACK AND CARS",
-        );
     }
     if session.show_performance {
         use bevy::diagnostic::FrameTimeDiagnosticsPlugin;

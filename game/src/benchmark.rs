@@ -240,19 +240,10 @@ fn asset_fingerprints(options: &Options) -> Result<BTreeMap<String, String>, Str
         format!("cars/{}/car.glb", options.car),
         format!("cars/{}/car.json", options.car),
     ];
-    if options.car == "gen22" {
-        if options.assets.join("cars/gen22/car_lod2.glb").is_file() {
-            names.push("cars/gen22/car_lod2.glb".into());
-        }
-        names.extend([
-            "cars/gen22/car_lod1.glb".into(),
-            "cars/gen22/teams.json".into(),
-        ]);
-        for lod in ["", "/lod1", "/lod2"] {
-            let compound = options.setup.compound.label().to_ascii_lowercase();
-            names.push(format!("cars/gen22/tyres{lod}/{compound}.png"));
-        }
-    }
+    names.extend([
+        "cars/gen26/car_lod1.glb".into(),
+        "cars/gen26/teams.json".into(),
+    ]);
     names.sort();
     names.dedup();
     for name in names {
@@ -520,45 +511,45 @@ mod tests {
         let root = std::env::var("F1_TEST_ASSETS").expect("F1_TEST_ASSETS");
         let evidence = std::env::var("F1_BENCHMARK_PLAN_OUTPUT")
             .expect("F1_BENCHMARK_PLAN_OUTPUT on disk, not tmpfs");
-        for track in ["spa", "silverstone", "bahrain", "cota"]
+        let (track, car) = ("spa", "gen26");
+        let output = format!("{evidence}/{track}-{car}");
+        let options = Options::parse(
+            [
+                "--assets",
+                &root,
+                "--track",
+                track,
+                "--car",
+                car,
+                "--benchmark",
+                &output,
+            ]
             .into_iter()
-            .filter(|track| Options::track_enabled(track))
-        {
-            for car in ["rb6", "gen22"] {
-                let output = format!("{evidence}/{track}-{car}");
-                let options = Options::parse(
-                    [
-                        "--assets",
-                        &root,
-                        "--track",
-                        track,
-                        "--car",
-                        car,
-                        "--benchmark",
-                        &output,
-                    ]
-                    .into_iter()
-                    .map(str::to_owned),
-                )
-                .unwrap();
-                let source = crate::assets::load_race(&options).unwrap();
-                let (initial, run) =
-                    Run::plan(&options, &source).unwrap_or_else(|e| panic!("{track} {car}: {e}"));
-                assert_eq!(initial.entrants.len(), options.opponents + 1);
-                assert!(initial
-                    .entrants
-                    .iter()
-                    .all(|e| matches!(e.driver, Driver::Ai(_)) && e.car.speed() > 8.));
-                assert_eq!(run.samples.len(), 6);
-                let mut repeat = initial.clone();
-                for _ in 0..TICKS {
-                    repeat.step(&[]);
-                }
-                assert_eq!(state_hash(&repeat), run.expected_hash);
-                assert!(run.minimum_clearance >= 12.);
-                eprintln!("BENCHMARK_PLAN {track} {car}: moving={:.1}/{:.1}kmh clearance={:.1}m final={:016x}", initial.entrants[0].car.speed()*3.6, initial.entrants[1].car.speed()*3.6, run.minimum_clearance, run.expected_hash);
-            }
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let source = crate::assets::load_race(&options).unwrap();
+        let (initial, run) =
+            Run::plan(&options, &source).unwrap_or_else(|e| panic!("{track} {car}: {e}"));
+        assert_eq!(initial.entrants.len(), options.opponents + 1);
+        assert!(initial
+            .entrants
+            .iter()
+            .all(|e| matches!(e.driver, Driver::Ai(_)) && e.car.speed() > 8.));
+        assert_eq!(run.samples.len(), 6);
+        let mut repeat = initial.clone();
+        for _ in 0..TICKS {
+            repeat.step(&[]);
         }
+        assert_eq!(state_hash(&repeat), run.expected_hash);
+        assert!(run.minimum_clearance >= 12.);
+        eprintln!(
+            "BENCHMARK_PLAN {track} {car}: moving={:.1}/{:.1}kmh clearance={:.1}m final={:016x}",
+            initial.entrants[0].car.speed() * 3.6,
+            initial.entrants[1].car.speed() * 3.6,
+            run.minimum_clearance,
+            run.expected_hash
+        );
     }
 
     #[test]

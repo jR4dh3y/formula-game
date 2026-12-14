@@ -224,55 +224,12 @@ fn drive(
                     "menu changed the preview camera's isolated layer"
                 );
             }
-            if tab == Tab::Car && proof.car_step < 2 {
-                let button = frontend.widgets[if proof.car_step == 0 {
-                    "car-rb6"
-                } else {
-                    "car-gen22"
-                }];
-                let body = frontend.widgets["settings-content"];
-                if button.top() < body.top() || button.bottom() > body.bottom() {
-                    input
-                        .0
-                        .events
-                        .push(egui::Event::PointerMoved(body.center()));
-                    input.0.events.push(egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        phase: egui::TouchPhase::Move,
-                        delta: egui::vec2(
-                            0.,
-                            if button.center().y > body.center().y {
-                                -180.
-                            } else {
-                                180.
-                            },
-                        ),
-                        modifiers: egui::Modifiers::default(),
-                    });
-                    proof.ticks = 0;
-                    return;
-                }
-                if proof.car_step == 0 {
-                    click(&mut proof, &mut input, frontend.widgets["car-rb6"].center());
-                    proof.car_step = 1;
-                } else {
-                    assert_eq!(car_preview.selected_car(), Some("rb6"));
-                    snapshot(&mut commands, &mut proof, "settings-Car-RB6");
-                    click(
-                        &mut proof,
-                        &mut input,
-                        frontend.widgets["car-gen22"].center(),
-                    );
-                    proof.car_step = 2;
-                }
-                proof.ticks = 0;
-                return;
-            }
-            if tab == Tab::Car && proof.car_step == 2 {
-                assert_eq!(car_preview.selected_car(), Some("gen22"));
+            if tab == Tab::Car && proof.car_step == 0 {
+                assert_eq!(car_preview.selected_car(), Some("gen26"));
+                proof.car_step = 2;
             }
             if tab == Tab::Car && proof.car_step == 2 && rect.width() > 1100. {
-                assert_eq!(frontend.draft.car, "gen22");
+                assert_eq!(frontend.draft.car, "gen26");
                 if frontend.draft.team != "ferrari" {
                     click(
                         &mut proof,
@@ -294,23 +251,15 @@ fn drive(
                     proof.ticks = 0;
                     return;
                 }
-                let expected_livery = frontend
-                    .teams
-                    .selection(&frontend.draft.team, &frontend.draft.driver)
-                    .ok()
-                    .and_then(|(team, driver)| {
-                        crate::materials::livery_texture(
-                            &frontend.draft.assets,
-                            &crate::teams::Teams::identity(team, driver),
-                            Some("lod1"),
-                            "source_paint_main_body_stickers_lod",
-                        )
-                    });
-                if let Some(expected) = expected_livery {
-                    assert_eq!(car_preview.applied_livery_path(), Some(expected.as_str()));
-                }
+                let expected = crate::assets::model_path(&frontend.draft, Some("ferrari"), false);
+                assert_eq!(
+                    car_preview.model_path(),
+                    Some(std::path::Path::new(&expected))
+                );
                 snapshot(&mut commands, &mut proof, "settings-Driver-Ferrari");
                 proof.car_step = 3;
+                proof.ticks = 0;
+                return;
             }
             if tab == Tab::Audio
                 && !proof.scrolled

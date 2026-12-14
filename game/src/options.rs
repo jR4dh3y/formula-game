@@ -16,6 +16,8 @@ pub struct Options {
     pub ai_cars: usize,
     pub ai_power: f64,
     pub ai_power_explicit: bool,
+    pub ai_style: racecraft_sim::AiStyle,
+    pub ai_style_explicit: bool,
     pub test_driver: bool,
     pub test_lobby: Option<usize>,
     pub track: String,
@@ -61,11 +63,10 @@ impl Options {
   --test-driver       drive this online client with a scripted controller
   --test-lobby N      automatically ready/start once N test clients join
   --assets DIR        asset directory (default: ./assets)
-  --track NAME        circuit (default: spa; other circuits require an exp build)
+  --track NAME        circuit (spa)
   --weather clear|storm   sky and thunder; track always stays dry
-  --car gen22|gen26|rb6  car era (default: gen22; rb22 is a deprecated alias)
-  --drift             drift mode: the Thar on the drift park, scored on angle and speed
-  --team ID           2022 team (default: first team in teams.json)
+  --car gen26         current car
+  --team ID           roster team (default: first team in teams.json)
   --driver ID         driver in that team (default: its first driver)
   --laps N            race length (default: 3)
   --opponents N       AI cars (default: 7)
@@ -100,8 +101,10 @@ impl Options {
             ai_cars: 0,
             ai_power: 1.,
             ai_power_explicit: false,
+            ai_style: racecraft_sim::AiStyle::F1ce,
+            ai_style_explicit: false,
             track: "spa".to_string(),
-            car: "gen22".to_string(),
+            car: "gen26".to_string(),
             weather: crate::sky::Weather::default(),
             weather_explicit: false,
             team: String::new(),
@@ -170,23 +173,21 @@ impl Options {
                     }
                     options.ai_power_explicit = true;
                 }
+                "--ai-style" => {
+                    options.ai_style = match value()?.as_str() {
+                        "f1ce" | "classic" => racecraft_sim::AiStyle::F1ce,
+                        "racecraft" => racecraft_sim::AiStyle::Racecraft,
+                        _ => return Err("AI style must be f1ce or racecraft".into()),
+                    };
+                    options.ai_style_explicit = true;
+                }
                 "--assets" => options.assets = PathBuf::from(value()?),
                 "--track" => options.track = value()?,
                 "--weather" => {
                     options.weather = value()?.parse()?;
                     options.weather_explicit = true;
                 }
-                "--car" => {
-                    options.car = value()?;
-                    if options.car == "rb22" {
-                        options.car = "gen22".into();
-                    }
-                    if !racecraft_sim::CarSpec::ERAS.contains(&options.car.as_str())
-                        && !racecraft_sim::CarSpec::DRIFT_CARS.contains(&options.car.as_str())
-                    {
-                        return Err("car must be rb6, gen22, gen26 or thar".into());
-                    }
-                }
+                "--car" => options.car = value()?,
                 "--team" => options.team = value()?,
                 "--driver" => options.driver = value()?,
                 "--laps" => {
@@ -216,13 +217,6 @@ impl Options {
                         "hard" => Compound::Hard,
                         other => return Err(format!("unknown tyre compound {other}")),
                     }
-                }
-                "--drift" => {
-                    options.car = crate::drift::CAR.into();
-                    options.track = crate::drift::TRACK.into();
-                    options.opponents = 0;
-                    options.grid_slot = 1;
-                    options.laps = 50;
                 }
                 "--auto-gears" => {
                     options.automatic_gears = true;
@@ -348,24 +342,15 @@ impl Options {
         Ok(options)
     }
 
-    /// Drift mode: a drift car, solo, scored by `crate::drift`.
-    pub fn drift(&self) -> bool {
-        racecraft_sim::CarSpec::DRIFT_CARS.contains(&self.car.as_str())
-    }
-
     pub fn track_enabled(track: &str) -> bool {
-        track == "spa" || track == crate::drift::TRACK || cfg!(feature = "exp")
+        track == "spa"
     }
 
     pub fn validate_track(&self) -> Result<(), String> {
-        if Self::track_enabled(&self.track) {
-            Ok(())
-        } else {
-            Err(format!(
-                "Only Spa is supported in this build. Track '{}' requires the experimental build (cargo build --release -p f1-the-game --features exp).",
-                self.track
-            ))
+        if !Self::track_enabled(&self.track) || self.car != "gen26" {
+            return Err("This build supports Spa and GEN26 only".into());
         }
+        Ok(())
     }
 
     pub fn player_assists(&self) -> Assists {
@@ -489,37 +474,41 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_tracks_require_the_exp_build() {
-        assert_eq!(parse(&[]).unwrap().track, "spa");
-        assert!(parse(&["--track", "spa"]).is_ok());
-        for track in ["silverstone", "bahrain", "cota", "other", "../tracks/spa"] {
-            let result = parse(&["--track", track]);
-            assert_eq!(result.is_ok(), cfg!(feature = "exp"), "{track}");
-            if let Err(error) = result {
-                assert!(error.contains("--features exp"));
-            }
+    fn race_build_rejects_drift_content() {
+        assert!(parse(&["--drift"]).is_err());
+        assert!(parse(&["--car", "thar"]).is_err());
+        assert!(parse(&["--track", "driftpark"]).is_err());
+    }
+
+    #[test]
+    fn only_spa_and_gen26_are_available() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!(defaults.track, "spa");
+        assert_eq!(defaults.car, "gen26");
+        assert!(parse(&["--car", "gen26", "--track", "spa"]).is_ok());
+        for car in ["gen22", "rb22", "rb6"] {
+            assert!(parse(&["--car", car]).is_err());
         }
-    }
-
-    #[test]
-    #[cfg(not(feature = "exp"))]
-    fn race_loading_rejects_experimental_tracks_even_without_cli_parsing() {
-        let mut options = parse(&[]).unwrap();
-        options.track = "silverstone".into();
-        let error = crate::assets::load_race(&options).err().unwrap();
-        assert!(error.contains("Only Spa is supported"), "{error}");
-    }
-
-    #[test]
-    fn reference_era_v8_is_default_and_modern_car_remains_selectable() {
-        assert_eq!(parse(&[]).unwrap().car, "gen22");
-        assert_eq!(parse(&["--car", "rb22"]).unwrap().car, "gen22");
+        for track in [
+            "silverstone",
+            "monza",
+            "montreal",
+            "interlagos",
+            "baku",
+            "bahrain",
+            "cota",
+            "../tracks/spa",
+        ] {
+            assert!(parse(&["--track", track]).is_err());
+            let mut options = defaults.clone();
+            options.track = track.into();
+            assert!(crate::assets::load_race(&options).is_err());
+        }
         let options = parse(&["--team", "ferrari", "--driver", "leclerc"]).unwrap();
         assert_eq!(
             (options.team.as_str(), options.driver.as_str()),
             ("ferrari", "leclerc")
         );
-        assert_eq!(parse(&["--car", "gen22"]).unwrap().car, "gen22");
     }
 
     #[test]

@@ -46,7 +46,7 @@ impl Weather {
     fn brightness(self) -> f32 {
         match self {
             Self::Clear => 12_000.,
-            Self::Storm => 1_800.,
+            Self::Storm => 2_350.,
         }
     }
 }
@@ -66,12 +66,15 @@ impl std::str::FromStr for Weather {
 pub(crate) struct Sun;
 
 #[derive(Resource)]
-pub(crate) struct Skies([[Handle<Image>; 3]; 2]);
+pub(crate) struct Skies {
+    visible: [[Handle<Image>; 3]; 2],
+    spa: [[Handle<Image>; 2]; 2],
+}
 
 /// Visual lightning and delayed thunder share the same paused race clock.
 #[derive(Resource)]
 pub(crate) struct Storm {
-    selected: Option<(Weather, usize, Vec3, bool)>,
+    selected: Option<(Weather, usize, Vec3, bool, Option<usize>)>,
     elapsed: f32,
     next_strike: f32,
     flash: f32,
@@ -133,6 +136,28 @@ fn cubemap(bytes: &[u8]) -> Image {
     image
 }
 
+// Keep the horizon out of the visible sky. It supplies the ground and
+// building reflections missing from the pure-sky lighting panorama.
+fn spa_probe(sky: &Image, grid: &Image) -> Image {
+    let mut probe = sky.clone();
+    let pixels = probe.data.as_mut().unwrap();
+    let mask = grid.data.as_ref().unwrap();
+    assert_eq!(pixels.len(), mask.len());
+    for (pixel, surface) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        if surface[3] != 0 {
+            pixel.copy_from_slice(surface);
+        }
+    }
+    probe
+}
+
+/// Afternoon light across the straights. Keep the reflection, sky and
+/// shadow camera on the same bearing when loading a race or changing cars.
+pub fn afternoon(sun: glam::DVec3) -> Vec3 {
+    let direction = Quat::from_rotation_y(1.99) * sun.as_vec3();
+    Vec3::new(direction.x, direction.y * 0.41, direction.z).normalize()
+}
+
 pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
     let bytes: [[&[u8]; 3]; 2] = [
         [
@@ -146,9 +171,18 @@ pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
             include_bytes!("../sky/storm-512.png"),
         ],
     ];
-    commands.insert_resource(Skies(
-        bytes.map(|levels| levels.map(|bytes| images.add(cubemap(bytes)))),
-    ));
+    let surroundings = [
+        cubemap(include_bytes!("../sky/spa-grid.png")),
+        cubemap(include_bytes!("../sky/spa-woodland.png")),
+    ];
+    let visible = bytes.map(|levels| levels.map(|bytes| images.add(cubemap(bytes))));
+    let spa = visible.each_ref().map(|levels| {
+        surroundings.each_ref().map(|mask| {
+            let probe = spa_probe(images.get(&levels[1]).unwrap(), mask);
+            images.add(probe)
+        })
+    });
+    commands.insert_resource(Skies { visible, spa });
     commands.init_resource::<Storm>();
     commands.insert_resource(GlobalAmbientLight {
         brightness: 650.,
@@ -161,14 +195,14 @@ pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
             illuminance: 65_000.,
             shadow_maps_enabled: true,
             contact_shadows_enabled: true,
-            shadow_depth_bias: 0.01,
-            shadow_normal_bias: 0.3,
+            shadow_depth_bias: 0.02,
+            shadow_normal_bias: 1.1,
             ..default()
         },
         Transform::IDENTITY.looking_to(sun, Vec3::Y),
         CascadeShadowConfigBuilder {
             first_cascade_far_bound: 20.,
-            maximum_distance: 90.,
+            maximum_distance: 240.,
             ..default()
         }
         .build(),
@@ -186,7 +220,7 @@ pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
         Transform::default(),
         Projection::Perspective(PerspectiveProjection {
             near: 0.1,
-            far: 2500.,
+            far: 4200.,
             ..default()
         }),
         Skybox::default(),
@@ -219,21 +253,34 @@ pub fn update(
         Level::Medium => 1,
         Level::High | Level::Ultra => 2,
     };
-    let direction = session.race.track.sun_direction;
-    let direction = Vec3::new(direction.x as f32, direction.y as f32, direction.z as f32);
+    let direction = afternoon(session.race.track.sun_direction);
+    // Change the reflection environment only when leaving or entering
+    // the pit complex. Hysteresis avoids refiltering near a stopped car.
+    let previous = storm.selected.and_then(|s| s.4);
+    let probe = (frontend.draft.track == "spa" && frontend.video.cinematic_lighting).then(|| {
+        let along = session.race.entrants[session.player].car.track_position.s;
+        let grid = session.race.track.delta(0., along);
+        let pad = if previous == Some(0) { 32. } else { 0. };
+        usize::from(grid < -370. - pad || grid > 880. + pad)
+    });
     let selected = (
         weather,
         quality,
         direction,
         frontend.video.cinematic_lighting,
+        probe,
     );
     if storm.selected != Some(selected) {
+        let weather_changed = storm.selected.is_none_or(|s| s.0 != weather);
         storm.selected = Some(selected);
-        storm.elapsed = 0.;
-        storm.next_strike = 8.;
-        storm.flash = 0.;
-        storm.thunder_at = None;
-        let handle = skies.0[usize::from(weather == Weather::Storm)][quality].clone();
+        if weather_changed {
+            storm.elapsed = 0.;
+            storm.next_strike = 8.;
+            storm.flash = 0.;
+            storm.thunder_at = None;
+        }
+        let index = usize::from(weather == Weather::Storm);
+        let handle = skies.visible[index][quality].clone();
         // The pinned clear panorama's sun azimuth is 0.6289321 radians.
         // Rotate both the visible sky and its reflection map with the track sun.
         let rotation = Quat::from_rotation_y((-direction.x).atan2(-direction.z) - 0.628_932_1);
@@ -243,11 +290,18 @@ pub fn update(
             commands
                 .entity(entity)
                 .insert(GeneratedEnvironmentMapLight {
-                    environment_map: handle.clone(),
-                    // Reflections must be no brighter than the visible sky,
-                    // or dark glossy parts (carbon, tyres) mirror a sky
-                    // brighter than the real one and turn grey.
-                    intensity: weather.brightness(),
+                    environment_map: if let Some(region) = probe {
+                        skies.spa[index][region].clone()
+                    } else {
+                        handle.clone()
+                    },
+                    // Restore skylight lost to the clipped highlights of the LDR panorama.
+                    intensity: weather.brightness()
+                        * if frontend.video.cinematic_lighting {
+                            1.08
+                        } else {
+                            1.
+                        },
                     rotation,
                     ..default()
                 });
@@ -261,15 +315,15 @@ pub fn update(
     let (illuminance, ambient_brightness, color) = match weather {
         Weather::Clear => {
             if frontend.video.cinematic_lighting {
-                (70_000., 650., Color::WHITE)
+                (101_000., 1350., Color::srgb(1., 0.94, 0.83))
             } else {
-                (65_000., 650., Color::WHITE)
+                (98_000., 650., Color::WHITE)
             }
         }
         // Ambient light also lights reflections, so it stays low: a strong
         // flat fill puts a white sheen on every glossy panel and turns dark
         // carbon light grey and Ferrari red pink.
-        Weather::Storm => (7_000. + flash * 18_000., 500., Color::srgb(0.72, 0.79, 1.)),
+        Weather::Storm => (9_000. + flash * 18_000., 650., Color::srgb(0.72, 0.79, 1.)),
     };
     for mut light in &mut sun {
         light.illuminance = illuminance;
@@ -283,8 +337,12 @@ pub fn update(
         } else {
             12.6
         };
+        ambient.color = Color::srgb(0.84, 0.91, 1.);
         ambient.brightness = ambient_brightness;
-        skybox.brightness = weather.brightness() * (1. + flash * 1.5);
+        skybox.brightness = match weather {
+            Weather::Clear => weather.brightness() * 0.69,
+            Weather::Storm => weather.brightness() * (1. + flash * 1.5),
+        };
     }
 }
 
@@ -310,6 +368,27 @@ mod tests {
                 image.texture_view_descriptor.unwrap().dimension,
                 Some(TextureViewDimension::Cube)
             );
+        }
+    }
+
+    #[test]
+    fn spa_probe_keeps_the_sky_above_the_grid_and_road_below() {
+        let grid = cubemap(include_bytes!("../sky/spa-grid.png"));
+        for sky in [
+            cubemap(include_bytes!("../sky/clear-256.png")),
+            cubemap(include_bytes!("../sky/storm-256.png")),
+        ] {
+            let probe = spa_probe(&sky, &grid);
+            let centre = |face: usize| 4 * (face * 256 * 256 + 128 * 256 + 128);
+            let up = centre(2);
+            let down = centre(3);
+            let pixels = probe.data.unwrap();
+            assert_eq!(pixels[up..up + 4], sky.data.unwrap()[up..up + 4]);
+            assert_eq!(
+                pixels[down..down + 4],
+                grid.data.as_ref().unwrap()[down..down + 4]
+            );
+            assert_eq!(pixels[down + 3], 255);
         }
     }
 

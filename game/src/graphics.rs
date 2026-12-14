@@ -54,10 +54,10 @@ impl Quality {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Low => "Basic shadows and FXAA. For integrated graphics.",
-            Self::Medium => "Temporal antialiasing, no screen-space effects.",
-            Self::High => "Bloom, motion blur, contact shadows and asphalt detail.",
-            Self::Ultra => "Ambient occlusion, sharpest shadows and the richest sky.",
+            Self::Low => "120 m shadows · Fewer details · Mirrors and particles off",
+            Self::Medium => "240 m shadows · Live mirrors · Detailed road and sky",
+            Self::High => "320 m shadows · Deeper contact shadows · Denser smoke and sparks",
+            Self::Ultra => "480 m shadows · More detailed distant cars · Highest particle count",
         }
     }
 
@@ -70,7 +70,7 @@ impl Quality {
             } else {
                 AntiAlias::Taa
             },
-            sharpening: 0.,
+            sharpening: if self >= Medium { 0.18 } else { 0. },
             shadow_resolution: match self {
                 Low => 1024,
                 Medium | High => 2048,
@@ -78,10 +78,14 @@ impl Quality {
             },
             shadow_cascades: match self {
                 Low => 2,
-                Medium | High => 2,
-                Ultra => 4,
+                Medium | High | Ultra => 4,
             },
-            shadow_distance: if self == High { 70. } else { 90. },
+            shadow_distance: match self {
+                Low => 120.,
+                Medium => 240.,
+                High => 320.,
+                Ultra => 480.,
+            },
             shadow_filter: if self == Low {
                 ShadowFilter::Hard
             } else {
@@ -90,10 +94,10 @@ impl Quality {
             contact_shadows: self >= High,
             ambient_occlusion: match self {
                 Low | Medium => Level::Off,
-                High => Level::Off,
+                High => Level::Medium,
                 Ultra => Level::High,
             },
-            sky: if self == Ultra {
+            sky: if self >= Medium {
                 Level::High
             } else {
                 Level::Medium
@@ -109,22 +113,25 @@ impl Quality {
                 Medium | High => Level::Medium,
                 Ultra => Level::High,
             },
-            saturation: if self >= Medium { 1.05 } else { 1. },
+            saturation: if self >= Medium { 1.035 } else { 1. },
             surface_detail: self >= Medium,
             cinematic_lighting: self >= Medium,
             camera_motion: self >= Medium,
             mirrors: self >= Medium,
-            effects: if self >= High {
-                Level::High
-            } else if self == Medium {
-                Level::Low
-            } else {
-                Level::Off
+            effects: match self {
+                Low => Level::Off,
+                Medium => Level::Low,
+                High => Level::High,
+                Ultra => Level::Ultra,
             },
-            bloom: if self >= High { 0.08 } else { 0. },
-            haze: if self >= Medium { 0.018 } else { 0. },
-            contrast: if self >= Medium { 1.01 } else { 1. },
-            motion_blur: if self >= High { 0.18 } else { 0. },
+            // Bloom causes visible bands across dark tyre treads. Keep it opt-in.
+            haze: if self >= Medium { 0.105 } else { 0. },
+            contrast: if self >= Medium { 1.018 } else { 1. },
+            motion_blur: match self {
+                Low => 0.,
+                Medium => 0.17,
+                High | Ultra => 0.24,
+            },
             ..Video::default()
         }
     }
@@ -311,8 +318,8 @@ impl Default for Video {
             anti_alias: AntiAlias::Taa,
             sharpening: 0.,
             shadow_resolution: 2048,
-            shadow_cascades: 3,
-            shadow_distance: 90.,
+            shadow_cascades: 4,
+            shadow_distance: 240.,
             shadow_filter: ShadowFilter::Soft,
             contact_shadows: true,
             ambient_occlusion: Level::Medium,
@@ -353,7 +360,7 @@ impl Video {
         }
         self.shadow_resolution = self.shadow_resolution.clamp(512, 8192).next_power_of_two();
         self.shadow_cascades = self.shadow_cascades.clamp(1, 4);
-        clean(&mut self.shadow_distance, 30., 300., 90.);
+        clean(&mut self.shadow_distance, 30., 600., 240.);
         clean(&mut self.sharpening, 0., 1., 0.);
         clean(&mut self.exposure, -3., 3., 0.);
         clean(&mut self.saturation, 0., 2., 1.);
@@ -411,6 +418,12 @@ impl Video {
         ] {
             section.contrast = self.contrast;
         }
+        if self.cinematic_lighting {
+            // Bevy centres contrast around 0.5 in linear HDR. Compensate the
+            // negative offset in the toe so dark paint retains its hue.
+            grading.shadows.lift = (self.contrast - 1.).max(0.) * 0.48;
+            grading.shadows.gamma = 1.06;
+        }
         grading
     }
 }
@@ -421,7 +434,7 @@ pub fn apply(
     mut commands: Commands,
     server: Res<AssetServer>,
     frontend: Res<crate::menu::Frontend>,
-    mut applied: Local<Option<(Video, bool)>>,
+    mut applied: Local<Option<(Video, bool, bool)>>,
     mut windows: Query<&mut Window>,
     cameras: Query<Entity, (With<Camera3d>, With<bevy_egui::PrimaryEguiContext>)>,
     mut lights: Query<(Entity, &mut DirectionalLight)>,
@@ -430,7 +443,9 @@ pub fn apply(
     mut ai_lod: ResMut<crate::assets::OpponentLodDistance>,
 ) {
     let video = frontend.video;
-    if *applied == Some((video, frontend.vsync)) || cameras.is_empty() {
+    let storm = frontend.draft.weather == crate::sky::Weather::Storm;
+    let current = Some((video, frontend.vsync, storm));
+    if *applied == current || cameras.is_empty() {
         return;
     }
     let present_mode = if frontend.vsync {
@@ -443,21 +458,20 @@ pub fn apply(
             window.present_mode = present_mode;
         }
     }
-    if applied.is_some_and(|(previous, _)| previous == video) {
-        *applied = Some((video, frontend.vsync));
+    if applied.is_some_and(|(previous, _, overcast)| previous == video && overcast == storm) {
+        *applied = current;
         return;
     }
     let texture_changed = applied
         .as_ref()
-        .is_some_and(|(previous, _)| previous.texture != video.texture);
-    *applied = Some((video, frontend.vsync));
+        .is_some_and(|(previous, ..)| previous.texture != video.texture);
+    *applied = current;
     if texture_changed {
         // Bevy otherwise keeps the old GLB and image handles alive, so a new
         // race would reuse the previous mip selection from the asset cache.
         for path in [
             format!("cars/{}/car.glb", frontend.draft.car),
-            "cars/gen22/car_lod1.glb".into(),
-            "cars/gen22/car_lod2.glb".into(),
+            "cars/gen26/car_lod1.glb".into(),
             format!("tracks/{}/visual.glb", frontend.draft.track),
         ] {
             server.reload(path);
@@ -472,7 +486,8 @@ pub fn apply(
         commands.entity(entity).insert(
             CascadeShadowConfigBuilder {
                 num_cascades: video.shadow_cascades,
-                first_cascade_far_bound: (video.shadow_distance * 0.12).min(10.0),
+                first_cascade_far_bound: (video.shadow_distance * 0.16).min(18.0),
+                overlap_proportion: 0.18,
                 maximum_distance: video.shadow_distance,
                 ..default()
             }
@@ -547,8 +562,8 @@ pub fn apply(
         if let Some(quality_level) = video.ambient_occlusion() {
             camera.insert(ScreenSpaceAmbientOcclusion {
                 quality_level,
-                radius: 0.32,
-                constant_object_thickness: 0.12,
+                radius: 0.56,
+                constant_object_thickness: 0.20,
             });
         }
         if video.contact_shadows && video.anti_alias != AntiAlias::Msaa4 {
@@ -600,9 +615,24 @@ pub fn apply(
         }
         if video.haze > 0. {
             camera.insert(DistanceFog {
-                color: Color::srgba(0.62, 0.70, 0.80, 1.0),
-                falloff: FogFalloff::Exponential {
-                    density: video.haze * 0.004,
+                // Keep the racing surface clear while successive tree lines
+                // lose warm tones and take on skylight in the distance.
+                color: if storm {
+                    Color::srgba(0.44, 0.49, 0.56, 0.9)
+                } else {
+                    Color::srgba(0.56, 0.66, 0.76, 0.83)
+                },
+                falloff: FogFalloff::Atmospheric {
+                    extinction: if storm {
+                        Vec3::splat(0.016)
+                    } else {
+                        Vec3::new(0.011, 0.009, 0.008)
+                    } * video.haze,
+                    inscattering: if storm {
+                        Vec3::splat(0.015)
+                    } else {
+                        Vec3::new(0.007, 0.0085, 0.010)
+                    } * video.haze,
                 },
                 ..default()
             });
@@ -743,14 +773,11 @@ mod tests {
     fn verification_configs_match_real_presets() {
         let output = std::process::Command::new("python3")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args(["-c", "import runpy,json; v=runpy.run_path('../tools/verify_visuals.py')['video']; print(json.dumps([v(p,True) for p in ['low','high','ultra']]))"])
+            .args(["-c", "import runpy,json; v=runpy.run_path('../tools/verify_visuals.py')['video']; print(json.dumps([v(p,True) for p in ['low','medium','high','ultra']]))"])
             .output().unwrap();
         assert!(output.status.success());
         let configs: Vec<Video> = serde_json::from_slice(&output.stdout).unwrap();
-        for (config, preset) in configs
-            .iter()
-            .zip([Quality::Low, Quality::High, Quality::Ultra])
-        {
+        for (config, preset) in configs.iter().zip(Quality::ALL) {
             assert_eq!(
                 *config,
                 preset.video(),

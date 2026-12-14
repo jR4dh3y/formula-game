@@ -58,12 +58,10 @@ pub fn prepare(
             let instance =
                 instances.instance(&compound, &handle.0, server.load(path), &mut materials);
             commands.entity(entity).insert(MeshMaterial3d(instance));
-        } else if options.car == "gen22" {
+        } else if matches!(options.car.as_str(), "gen22" | "gen26") {
             if let Some(path) = session.identities[surface.entrant]
                 .as_ref()
-                .and_then(|identity| {
-                    livery_texture(&options.assets, identity, surface.lod, &name.0)
-                })
+                .and_then(|identity| car_texture(&options, identity, surface.lod, &name.0))
             {
                 let instance =
                     instances.instance(&path, &handle.0, server.load(path.clone()), &mut materials);
@@ -72,6 +70,30 @@ pub fn prepare(
         }
         commands.entity(entity).insert(SurfaceReady);
     }
+}
+
+/// GEN26 has a separate UV layout per chassis. Use the exported material
+/// name so a substitute car cannot pick up another chassis's number sheet.
+pub(crate) fn car_texture(
+    options: &crate::options::Options,
+    identity: &crate::teams::Identity,
+    lod: Option<&str>,
+    material: &str,
+) -> Option<String> {
+    if options.car == "gen22" {
+        return livery_texture(&options.assets, identity, lod, material);
+    }
+    let part = material.split('.').next()?;
+    if options.car != "gen26"
+        || !(part.contains("number") || matches!(part, "redbull_paint" | "redbull_decals"))
+    {
+        return None;
+    }
+    if !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    let team = format!("cars/gen26/liveries/{}", identity.team);
+    find_art(&options.assets, &team, &identity.driver, lod, part)
 }
 
 /// Driver artwork overrides team artwork; reduced textures fall back to full size.
@@ -91,8 +113,28 @@ pub(crate) fn livery_texture(
     } else {
         part
     };
-    let team = format!("cars/gen22/liveries/{}", identity.team);
-    for directory in [format!("{team}/{}", identity.driver), team] {
+    let legacy = match identity.team.as_str() {
+        "audi" => Some("alfaromeo"),
+        "racingbulls" => Some("alphatauri"),
+        _ => None,
+    };
+    for id in std::iter::once(identity.team.as_str()).chain(legacy) {
+        let team = format!("cars/gen22/liveries/{id}");
+        if let Some(path) = find_art(root, &team, &identity.driver, lod, part) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_art(
+    root: &std::path::Path,
+    team: &str,
+    driver: &str,
+    lod: Option<&str>,
+    part: &str,
+) -> Option<String> {
+    for directory in [format!("{team}/{driver}"), team.to_owned()] {
         if let Some(lod) = lod {
             let path = format!("{directory}/{lod}/{part}.png");
             if root.join(&path).is_file() {
@@ -145,9 +187,9 @@ impl SurfaceMaterials {
     }
 }
 
-const SATIN_ROUGHNESS: f32 = 0.72;
+const SATIN_ROUGHNESS: f32 = 0.41;
 const TYRE_TINT: f32 = 0.7;
-const SATIN_REFLECTANCE: f32 = 0.25;
+const SATIN_REFLECTANCE: f32 = 0.37;
 
 /// Livery surfaces that are bare or satin carbon on a real car: floor, wings,
 /// wheel covers and cockpit padding. Their liveries are mostly black, and a
@@ -157,6 +199,22 @@ fn satin_paint(name: &str) -> bool {
     ["floor", "wing", "covers", "cockpit_foam"]
         .iter()
         .any(|part| name.contains(part))
+}
+
+fn body_paint(name: &str) -> bool {
+    ["paint", "decal", "number", "redbull_color", "chassis"]
+        .iter()
+        .any(|part| name.contains(part))
+        || matches!(name, "body" | "body_slice")
+}
+
+fn lacquer(material: &mut StandardMaterial, cinematic: bool) {
+    material.metallic = 0.;
+    material.reflectance = if cinematic { 0.48 } else { 0.44 };
+    material.perceptual_roughness = if cinematic { 0.22 } else { 0.30 };
+    // Bevy 0.20's normal prepass initializes N but skips clearcoat_N.
+    // Use one specular lobe so highlights follow the surface with SSAO too.
+    material.clearcoat = 0.;
 }
 
 pub(crate) fn calibrate(name: &str, material: &mut StandardMaterial) {
@@ -172,9 +230,7 @@ pub(crate) fn calibrate(name: &str, material: &mut StandardMaterial) {
         // Neutral stock paint also handles older assets with embedded artwork.
         material.base_color_texture = None;
         material.base_color = Color::linear_rgb(0.32, 0.34, 0.36);
-        material.reflectance = 0.4;
-        material.clearcoat = 0.12;
-        material.clearcoat_perceptual_roughness = 0.2;
+        lacquer(material, false);
         return;
     }
     // Other Gen22 PBR values and texture maps are authored by the exporter.
@@ -188,37 +244,31 @@ pub(crate) fn calibrate(name: &str, material: &mut StandardMaterial) {
         material.metallic = 1.;
         material.perceptual_roughness = 0.12;
         material.reflectance = 0.5;
-    } else if ["tyre", "tread", "sidewall"]
+    } else if ["tyre", "tire_", "tread", "sidewall"]
         .iter()
         .any(|part| name.contains(part))
     {
         material.metallic = 0.;
-        material.perceptual_roughness = 0.85;
-        material.reflectance = 0.5;
+        // A polished rolling band gives the slick a rounded highlight.
+        material.perceptual_roughness = if name.contains("tread") { 0.55 } else { 0.76 };
+        material.reflectance = if name.contains("tread") { 0.61 } else { 0.46 };
         material.clearcoat = 0.;
     } else if matches!(name.as_str(), "suit" | "rubber" | "brake") {
         material.metallic = 0.;
         material.perceptual_roughness = 0.8;
         material.reflectance = 0.25;
-    } else if matches!(name.as_str(), "rim" | "metal") {
-        material.metallic = 0.8;
-        material.perceptual_roughness = 0.35;
+    } else if matches!(name.as_str(), "rim" | "metal")
+        || name.contains("_wheel_hub")
+        || name.ends_with("_wheel")
+    {
+        material.metallic = 0.72;
+        material.perceptual_roughness = 0.28;
     } else if name.contains("carbon") {
         material.metallic = 0.;
-        material.perceptual_roughness = if name == "carbon_gloss" { 0.32 } else { 0.65 };
-        material.reflectance = 0.18;
-    } else if ["paint", "decals", "number", "redbull_color"]
-        .iter()
-        .any(|part| name.contains(part))
-        || name == "body"
-        || name == "body_slice"
-    {
-        // Painted composite is dielectric, not polished metal. Keep the livery map.
-        material.metallic = 0.;
-        material.perceptual_roughness = 0.48;
-        material.reflectance = 0.25;
-        // Legacy body artwork mixes painted and exposed composite regions.
-        material.clearcoat = 0.;
+        material.perceptual_roughness = if name.contains("gloss") { 0.26 } else { 0.38 };
+        material.reflectance = 0.39;
+    } else if body_paint(&name) {
+        lacquer(material, false);
     } else if name.contains("glass") {
         material.metallic = 0.;
         material.perceptual_roughness = 0.18;
@@ -251,14 +301,8 @@ pub fn finishes(
             material.clearcoat = 0.;
             material.perceptual_roughness = SATIN_ROUGHNESS;
             material.reflectance = SATIN_REFLECTANCE;
-        } else if name.starts_with("source_paint_") {
-            // Current liveries are mostly satin paint over carbon: a light
-            // lacquer, not a road car's mirror clearcoat that washes the
-            // colours out to pastel under a bright sky.
-            material.clearcoat = if enabled { 0.12 } else { 0. };
-            material.clearcoat_perceptual_roughness = 0.2;
-            material.perceptual_roughness = if enabled { 0.34 } else { 0.36 };
-            material.reflectance = if enabled { 0.5 } else { 0.4 };
+        } else if body_paint(&name) {
+            lacquer(&mut material, enabled);
         } else if name == "tyre" {
             // Rubber is matte; a glossy tyre mirrors the sky and reads grey.
             material.perceptual_roughness = 0.85;
@@ -357,6 +401,32 @@ mod tests {
             "source_paint_main_body_stickers"
         )
         .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renamed_teams_prefer_current_art_over_legacy_folders() {
+        let root = std::env::temp_dir().join(format!("f1-renamed-{}", std::process::id()));
+        let teams =
+            crate::teams::Teams::parse(include_bytes!("../../tools/car/teams.json")).unwrap();
+        for (new, old) in [("audi", "alfaromeo"), ("racingbulls", "alphatauri")] {
+            let (team, driver) = teams.selection(new, "").unwrap();
+            let identity = crate::teams::Teams::identity(team, driver);
+            for id in [old, new] {
+                let path = format!("cars/gen22/liveries/{id}/lod1/front_wing.png");
+                std::fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(&path), []).unwrap();
+                assert_eq!(
+                    livery_texture(
+                        &root,
+                        &identity,
+                        Some("lod1"),
+                        "source_paint_front_wing_lod"
+                    ),
+                    Some(path)
+                );
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -586,9 +656,12 @@ mod tests {
         calibrate("source_paint_main_body_stickers_lod.001", &mut paint);
         assert_eq!(paint.base_color, Color::linear_rgb(0.32, 0.34, 0.36));
         assert!(paint.base_color_texture.is_none());
-        assert_eq!(paint.perceptual_roughness, 0.3);
-        assert_eq!(paint.clearcoat, 0.12);
-        assert_eq!(paint.reflectance, 0.4);
+        assert_eq!(paint.clearcoat, 0.);
+        let satin = paint.perceptual_roughness;
+        lacquer(&mut paint, true);
+        assert_eq!(paint.clearcoat, 0.);
+        assert!(paint.perceptual_roughness < satin);
+        assert!(paint.reflectance > 0.);
     }
 
     #[test]
@@ -604,7 +677,12 @@ mod tests {
         assert_eq!(paint.base_color, color);
         assert_eq!(paint.metallic, 0.);
         assert!(paint.perceptual_roughness >= 0.3);
-        for name in ["tyre", "tread", "sidewall.007"] {
+        for (name, roughness, reflectance) in [
+            ("tyre", 0.76, 0.46),
+            ("TIRE_TREAD", 0.55, 0.61),
+            ("tread_medium.007", 0.55, 0.61),
+            ("sidewall.007", 0.76, 0.46),
+        ] {
             let mut tyre = StandardMaterial {
                 base_color: Color::linear_rgb(0.04, 0.04, 0.04),
                 ..default()
@@ -612,8 +690,8 @@ mod tests {
             let rubber = tyre.base_color;
             calibrate(name, &mut tyre);
             assert_eq!(tyre.base_color, rubber);
-            assert_eq!(tyre.perceptual_roughness, 0.85);
-            assert_eq!(tyre.reflectance, 0.5);
+            assert_eq!(tyre.perceptual_roughness, roughness);
+            assert_eq!(tyre.reflectance, reflectance);
             assert_eq!(tyre.metallic, 0.);
         }
     }

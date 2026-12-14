@@ -170,88 +170,39 @@ struct TrackSummary {
 impl Catalog {
     pub fn discover(root: &Path) -> Self {
         let mut catalog = Self::default();
-        for (directory, deferred) in [("tracks", false), ("deferred", true)] {
-            if deferred && !cfg!(feature = "exp") {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let id = entry.file_name().to_string_lossy().into_owned();
-                if !Options::track_enabled(&id) {
-                    continue;
-                }
-                let summary = std::fs::read(path.join("track.json"))
-                    .ok()
-                    .and_then(|data| serde_json::from_slice::<TrackSummary>(&data).ok());
-                let Some(summary) = summary else { continue };
-                let unavailable = if deferred {
-                    Some("Conversion deferred: the drivable surface still needs repair.".into())
-                } else if !path.join("visual.glb").is_file()
-                    || !path.join("collision.bin").is_file()
-                    || summary.centerline.len() < 8
-                {
-                    Some("Missing converted scene, collision geometry or centerline.".into())
-                } else {
-                    None
-                };
-                catalog.circuits.push(Circuit {
-                    id,
-                    name: summary.name,
-                    outline: summary.centerline,
-                    unavailable,
-                });
-            }
+        let path = root.join("tracks/spa");
+        if let Some(summary) = std::fs::read(path.join("track.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<TrackSummary>(&data).ok())
+        {
+            let missing = !path.join("visual.glb").is_file()
+                || !path.join("collision.bin").is_file()
+                || summary.centerline.len() < 8;
+            catalog.circuits.push(Circuit {
+                id: "spa".into(),
+                name: summary.name,
+                outline: summary.centerline,
+                unavailable: missing
+                    .then(|| "Missing converted scene, collision geometry or centerline.".into()),
+            });
         }
-        catalog.circuits.sort_by(|a, b| {
-            a.unavailable
-                .is_some()
-                .cmp(&b.unavailable.is_some())
-                .then(a.name.cmp(&b.name))
-        });
-        for (id, name, description) in [
-            ("rb6", "Red Bull RB6", "2010 / V8 / 7-speed / 18,000 RPM"),
-            (
-                "gen22",
-                "2022 ground effect",
-                "V6 hybrid / 8-speed / shared team model",
-            ),
-            (
-                "gen26",
-                "2026 active aero",
-                "50/50 hybrid / active wings / overtake mode",
-            ),
-            (
-                "thar",
-                "Mahindra Thar Roxx",
-                "Drift mode / 260 kW drift build / rear drive / handbrake",
-            ),
-        ] {
-            let car = root.join("cars").join(id);
-            if car.join("car.glb").is_file()
-                && car.join("car.json").is_file()
-                && (id != "gen22" || crate::teams::Teams::load(root).is_ok())
-            {
-                catalog.cars.push(CarChoice {
-                    id: id.into(),
-                    name,
-                    description,
-                });
-            }
+        let car = root.join("cars/gen26");
+        if car.join("car.glb").is_file()
+            && car.join("car.json").is_file()
+            && crate::teams::Teams::load(root).is_ok()
+        {
+            catalog.cars.push(CarChoice {
+                id: "gen26".into(),
+                name: "2026 active aero",
+                description: "50/50 hybrid / active wings / overtake mode",
+            });
         }
         catalog
     }
 
     fn car_available(&self, options: &Options) -> bool {
         self.cars.iter().any(|car| car.id == options.car)
-            && (options.car != "gen22"
-                || options.opponents == 0
-                || options.assets.join("cars/gen22/car_lod1.glb").is_file())
+            && (options.opponents == 0 || options.assets.join("cars/gen26/car_lod1.glb").is_file())
     }
 }
 
@@ -289,6 +240,7 @@ impl Frontend {
         let (store, prefs) = crate::preferences::Store::load(options);
         let mut draft = options.clone();
         draft.ai_power = prefs.ai_power;
+        draft.ai_style = prefs.ai_style;
         draft.camera = prefs.camera;
         draft.weather = prefs.weather;
         let teams = crate::teams::Teams::load(&options.assets).unwrap_or_default();
@@ -412,6 +364,7 @@ pub fn apply(
         corner_braking: frontend.corner_braking,
         racing_line: frontend.show_racing_line,
         ai_power: frontend.draft.ai_power,
+        ai_style: frontend.draft.ai_style,
         camera: frontend.draft.camera,
         views: frontend.views.clone(),
         graphics: frontend.graphics,
@@ -495,8 +448,7 @@ pub fn apply(
     }
     let sun = race.track.sun_direction;
     for mut light in &mut lights {
-        *light = Transform::IDENTITY
-            .looking_to(Vec3::new(sun.x as f32, sun.y as f32, sun.z as f32), Vec3::Y);
+        *light = Transform::IDENTITY.looking_to(crate::sky::afternoon(sun), Vec3::Y);
     }
     for mut window in &mut windows {
         window.title = if selected.host.is_some() || selected.join.is_some() {
@@ -509,12 +461,8 @@ pub fn apply(
         identities,
         rig,
         guidance: crate::driving::Guidance::new(&race, player),
-        corner_braking: if selected.drift() {
-            0.
-        } else {
-            frontend.corner_braking
-        },
-        show_racing_line: !selected.drift() && frontend.show_racing_line,
+        corner_braking: frontend.corner_braking,
+        show_racing_line: frontend.show_racing_line,
         show_performance: session.show_performance,
         minimap: hud::Minimap::new(&race.track),
         poses: crate::pose::Poses::new(&race),
@@ -531,7 +479,6 @@ pub fn apply(
         impact: 0.,
         pending_impact: 0.,
         contacts: Vec::new(),
-        drift_score: default(),
         screen: Screen::Loading,
     };
     *options = selected;
@@ -876,6 +823,10 @@ pub fn ui(
     );
     if session.screen == Screen::Racing && !online.as_ref().is_some_and(|o| o.owns_racing_screen())
     {
+        if !session.ready {
+            launch_screen(&mut viewport, &session.race.track.name, textures.finished);
+            context.request_repaint();
+        }
         frontend.draft.camera = session.camera.mode;
         return Ok(());
     }
@@ -894,7 +845,7 @@ pub fn ui(
     // Online loading stays on the Room page, where the roster and Leave live.
     if session.screen == Screen::Loading && !multiplayer {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACKDROP.gamma_multiply(0.9)))
+            .frame(egui::Frame::new().fill(BACKDROP))
             .show(&mut viewport, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.38);
@@ -1196,17 +1147,12 @@ pub fn ui(
     }
     if frontend.race_started {
         let player = session.player;
-        let drift = options.drift();
-        session.race.entrants[player].car.assists = if drift {
-            crate::drift::assists(frontend.aids)
-        } else {
-            frontend.aids
-        };
+        session.race.entrants[player].car.assists = frontend.aids;
         options.driver_aids = Some(frontend.aids);
         options.automatic_gears = frontend.aids.automatic_gears;
         options.corner_braking = frontend.corner_braking;
-        session.corner_braking = if drift { 0. } else { frontend.corner_braking };
-        session.show_racing_line = !drift && frontend.show_racing_line;
+        session.corner_braking = frontend.corner_braking;
+        session.show_racing_line = frontend.show_racing_line;
     }
     Ok(())
 }
@@ -1314,59 +1260,6 @@ fn page(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Part)) {
 }
 
 fn selection(ui: &mut egui::Ui, catalog: &Catalog, draft: &mut Options) {
-    let drift_ready = catalog.cars.iter().any(|car| car.id == crate::drift::CAR)
-        && catalog
-            .circuits
-            .iter()
-            .any(|track| track.id == crate::drift::TRACK && track.unavailable.is_none());
-    if drift_ready {
-        section(ui, "Mode");
-        ui.horizontal(|ui| {
-            let drift = draft.drift();
-            let race_car = catalog
-                .cars
-                .iter()
-                .filter(|car| car.id != crate::drift::CAR)
-                .min_by_key(|car| car.id != "gen22");
-            let race_track = catalog
-                .circuits
-                .iter()
-                .filter(|track| track.id != crate::drift::TRACK && track.unavailable.is_none())
-                .min_by_key(|track| track.id != "spa");
-            if ui
-                .add_enabled(
-                    race_car.is_some() && race_track.is_some(),
-                    egui::Button::selectable(!drift, "Race"),
-                )
-                .clicked()
-                && drift
-            {
-                if let (Some(car), Some(track)) = (race_car, race_track) {
-                    draft.car = car.id.clone();
-                    draft.track = track.id.clone();
-                    draft.opponents = 7;
-                    draft.grid_slot = 6;
-                    draft.laps = 3;
-                }
-            }
-            if ui
-                .selectable_label(drift, "Drift")
-                .on_hover_text(
-                    "The Thar on the drift park. Score on slide angle and speed; \
-                     link slides for a multiplier. Space is the handbrake.",
-                )
-                .clicked()
-                && !drift
-            {
-                draft.car = crate::drift::CAR.into();
-                draft.track = crate::drift::TRACK.into();
-                draft.opponents = 0;
-                draft.grid_slot = 1;
-                draft.laps = 50;
-            }
-        });
-        ui.separator();
-    }
     section(ui, "Circuit");
     circuit_choice(ui, catalog, draft);
     ui.separator();
@@ -1391,13 +1284,7 @@ pub(crate) fn circuit_choice(ui: &mut egui::Ui, catalog: &Catalog, draft: &mut O
         .width(ui.available_width())
         .selected_text(selected)
         .show_ui(ui, |ui| {
-            // The drift park belongs to drift mode, and drift mode to it.
-            let drift = draft.drift();
-            for track in catalog
-                .circuits
-                .iter()
-                .filter(|track| (track.id == crate::drift::TRACK) == drift)
-            {
+            for track in &catalog.circuits {
                 ui.add_enabled_ui(track.unavailable.is_none(), |ui| {
                     ui.selectable_value(&mut draft.track, track.id.clone(), &track.name);
                 });
@@ -1440,6 +1327,7 @@ fn selection_rest(ui: &mut egui::Ui, draft: &mut Options) {
         });
     }
     ai_power_slider(ui, &mut draft.ai_power);
+    ai_style_choice(ui, &mut draft.ai_style);
     draft.grid_slot = draft.grid_slot.clamp(1, draft.opponents + 1);
     setting_row(ui, "Grid position", |ui| {
         ui.add_sized(
@@ -1467,43 +1355,20 @@ pub(crate) fn ai_power_slider(ui: &mut egui::Ui, power: &mut f64) {
     });
 }
 
+/// Shared by solo setup and the multiplayer host rules.
+pub(crate) fn ai_style_choice(ui: &mut egui::Ui, style: &mut racecraft_sim::AiStyle) {
+    use racecraft_sim::AiStyle;
+    setting_row(ui, "AI driving", |ui| {
+        ui.selectable_value(style, AiStyle::F1ce, "Classic");
+        ui.selectable_value(style, AiStyle::Racecraft, "Racecraft");
+    });
+}
+
 /// Car model.
 fn car_model_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
-    let draft = &mut frontend.draft;
-    let catalog = &frontend.catalog;
-    section(ui, "Car");
-    ui.horizontal_wrapped(|ui| {
-        let drift = draft.drift();
-        for car in catalog
-            .cars
-            .iter()
-            .filter(|car| racecraft_sim::CarSpec::DRIFT_CARS.contains(&car.id.as_str()) == drift)
-        {
-            let response = ui
-                .radio_value(
-                    &mut draft.car,
-                    car.id.clone(),
-                    match car.id.as_str() {
-                        "gen22" => "2022 car",
-                        "gen26" => "2026 car",
-                        _ => car.name,
-                    },
-                )
-                .on_hover_text(car.description);
-            #[cfg(test)]
-            match car.id.as_str() {
-                "gen22" => {
-                    frontend.widgets.insert("car-gen22", response.rect);
-                }
-                "rb6" => {
-                    frontend.widgets.insert("car-rb6", response.rect);
-                }
-                _ => {}
-            }
-            #[cfg(not(test))]
-            let _ = response;
-        }
-    });
+    if let Some(car) = frontend.catalog.cars.first() {
+        ui.label(car.name).on_hover_text(car.description);
+    }
 }
 
 /// Tyres and wings.
@@ -1556,13 +1421,6 @@ fn setup_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
 fn driver_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     let draft = &mut frontend.draft;
     let teams = &frontend.teams;
-    if draft.car == "rb6" {
-        ui.heading("Red Bull Racing");
-        ui.label(
-            "The 2010 RB6 races in its own livery. Pick the 2022 car under Car to choose a team.",
-        );
-        return;
-    }
     section(ui, "Team");
     ui.columns(2, |columns| {
         for (index, team) in teams.teams.iter().enumerate() {
@@ -1605,11 +1463,9 @@ fn car_driver_page(ui: &mut egui::Ui, frontend: &mut Frontend, preview: &car_pre
         .teams
         .selection(&frontend.draft.team, &frontend.draft.driver)
         .ok();
-    if frontend.draft.car == "gen22" {
-        if let Some((team, driver)) = identity {
-            ui.heading(format!("#{}  {}", driver.number, driver.name));
-            ui.label(RichText::new(&team.name).color(DIM));
-        }
+    if let Some((team, driver)) = identity {
+        ui.heading(format!("#{}  {}", driver.number, driver.name));
+        ui.label(RichText::new(&team.name).color(DIM));
     } else if let Some(car) = frontend
         .catalog
         .cars
@@ -2099,7 +1955,7 @@ fn graphics_panel(ui: &mut egui::Ui, frontend: &mut Frontend, session: &mut Sess
         setting_row(lighting, "Shadow distance", |ui| {
             ui.add_sized(
                 egui::vec2(ui.available_width(), 28.),
-                egui::Slider::new(&mut video.shadow_distance, 30.0..=300.0).suffix(" m"),
+                egui::Slider::new(&mut video.shadow_distance, 30.0..=600.0).suffix(" m"),
             );
         });
         video_choice(
@@ -2521,7 +2377,6 @@ fn controls_panel(ui: &mut egui::Ui) {
         ["Look back", "B (hold)", "Right stick back"],
         ["Shift up / down", "E / Q", "RB / LB"],
         ["Harvest mode (2026 car)", "H", "D-pad down"],
-        ["Handbrake (drift car)", "Space", "D-pad left"],
         ["Cycle camera", "C (or 1 / 2 / 3)", "Y"],
         ["Adjust camera", "F4", "-"],
         ["Pause / resume", "Esc or P", "Start"],
@@ -2750,9 +2605,9 @@ mod tests {
     }
 
     #[test]
-    fn gen22_requires_roster_and_opponent_lod_for_the_selected_field() {
+    fn gen26_requires_roster_and_opponent_lod_for_the_selected_field() {
         let root = std::env::temp_dir().join(format!("f1-car-catalog-{}", std::process::id()));
-        let car = root.join("cars/gen22");
+        let car = root.join("cars/gen26");
         std::fs::create_dir_all(&car).unwrap();
         for name in ["car.glb", "car.json"] {
             std::fs::write(car.join(name), []).unwrap();
@@ -2805,37 +2660,11 @@ mod tests {
             }
         }
         let catalog = Catalog::discover(&root);
-        assert_eq!(
-            catalog.circuits.len(),
-            if cfg!(feature = "exp") { 4 } else { 1 }
-        );
-        assert_eq!(
-            catalog
-                .circuits
-                .iter()
-                .filter(|track| track.unavailable.is_none())
-                .count(),
-            if cfg!(feature = "exp") { 2 } else { 1 }
-        );
-        assert!(catalog.circuits.iter().any(|track| track.id == "spa"));
-        assert_eq!(
-            catalog
-                .circuits
-                .iter()
-                .any(|track| track.id == "silverstone"),
-            cfg!(feature = "exp")
-        );
-        if cfg!(feature = "exp") {
-            assert!(catalog
-                .circuits
-                .iter()
-                .find(|track| track.id == "needs-repair")
-                .unwrap()
-                .unavailable
-                .as_ref()
-                .unwrap()
-                .contains("deferred"));
-        }
+        assert_eq!(catalog.circuits.len(), 1);
+        assert_eq!(catalog.circuits[0].id, "spa");
+        assert!(catalog.circuits[0].unavailable.is_none());
+        std::fs::remove_file(root.join("tracks/spa/visual.glb")).unwrap();
+        assert!(Catalog::discover(&root).circuits[0].unavailable.is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,8 +1,8 @@
 //! Surface effects use race time and contact telemetry; neither RNG nor wall time enters the emitters.
 //!
 //! Smoke, dust and sparks are instances of one quad drawn by `particles.wesl`:
-//! every particle's path is a closed form of its age, so a rewind or a replay
-//! shows the same cloud. Skid marks stay ordinary decals.
+//! smoke density is integrated in a shared, repeating world-space volume.
+//! Wake displacement depends on the current race snapshot, never render FPS.
 use crate::{graphics::Level, menu::Frontend, sky::Weather, Session};
 use bevy::{
     asset::RenderAssetUsages,
@@ -24,8 +24,8 @@ const BOUNCE: f32 = 0.38;
 pub const IMPACT_THRESHOLD: f32 = 700.;
 /// Seconds of relative motion a spark's streak covers, like a shutter.
 const STREAK_SHUTTER: f32 = 0.017;
-/// Texels along each edge of the smoke cloud sheet.
-const NOISE_SIZE: usize = 128;
+/// One shared 1 MiB volume for every emitter.
+const NOISE_SIZE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -76,7 +76,7 @@ pub struct ParticleMaterial {
     tint: Vec4,
     #[uniform(0)]
     ambient: Vec4,
-    #[texture(1)]
+    #[texture(1, dimension = "3d")]
     #[sampler(2)]
     noise: Handle<Image>,
     additive: bool,
@@ -133,9 +133,9 @@ pub struct Resources {
 /// Colour, and optical thickness (smoke and dust) or radiance (sparks), of each airborne kind.
 const TINTS: [Vec4; 4] = [
     // Burnt rubber smoke is a slightly blue white.
-    Vec4::new(0.5, 0.505, 0.52, 3.0),
-    Vec4::new(0.3, 0.28, 0.17, 2.2),
-    Vec4::new(0.42, 0.37, 0.29, 2.8),
+    Vec4::new(0.5, 0.505, 0.52, 0.56),
+    Vec4::new(0.32, 0.27, 0.16, 0.62),
+    Vec4::new(0.48, 0.39, 0.26, 0.84),
     // Written to the frame as is: far past white, so bloom picks it up.
     Vec4::new(1., 1., 1., 150.),
 ];
@@ -148,72 +148,65 @@ fn ambient(weather: Weather) -> Vec3 {
     }
 }
 
-/// A tiling sheet of cloud: red is a slow billow, green finer wisps, and
-/// blue and alpha the billow's slope, which the shader lights as lumps.
+/// Seamless 3D value noise. R holds optical density, G fine breakup and
+/// BA a horizontal density gradient for light scattering and domain warping.
 fn noise_image() -> Image {
-    fn lattice(cell: IVec2, period: i32, salt: u32) -> f32 {
-        let cell = cell.rem_euclid(IVec2::splat(period)).as_uvec2();
-        let mut h = cell
-            .x
-            .wrapping_mul(0x9E37_79B1)
-            .wrapping_add(cell.y.wrapping_mul(0x85EB_CA77))
-            .wrapping_add(salt.wrapping_mul(0xC2B2_AE3D));
-        h ^= h >> 15;
-        h = h.wrapping_mul(0x2C1B_3C6D);
-        h ^= h >> 12;
-        (h & 0xFFFF) as f32 / 65535.
-    }
-    fn octave(at: Vec2, period: i32, salt: u32) -> f32 {
-        let scaled = at * period as f32;
-        let cell = scaled.floor();
-        let f = scaled - cell;
-        let s = f * f * (3. - 2. * f);
-        let cell = cell.as_ivec2();
-        let corner = |x, y| lattice(cell + IVec2::new(x, y), period, salt);
-        let near = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * s.x;
-        let far = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * s.x;
-        near + (far - near) * s.y
-    }
-    fn cloud(at: Vec2, periods: [i32; 4], salt: u32) -> f32 {
-        let mut sum = 0.;
-        let mut weight = 0.5;
-        for (index, period) in periods.into_iter().enumerate() {
-            sum += octave(at, period, salt + index as u32) * weight;
-            weight *= 0.5;
+    const N: usize = NOISE_SIZE;
+    let mut density = vec![0.; N * N * N];
+    let mut fine = vec![0.; N * N * N];
+    let index = |x: usize, y: usize, z: usize| (z * N + y) * N + x;
+    for (period, weight) in [(4, 0.57), (8, 0.28), (16, 0.15), (32, 1.)] {
+        let lattice: Vec<_> = (0..period * period * period)
+            .map(|i| noise(42, i, period))
+            .collect();
+        let axis: [(usize, usize, f32); N] = std::array::from_fn(|i| {
+            let x = i as f32 * period as f32 / N as f32;
+            let f = x.fract();
+            (x as usize, (x as usize + 1) % period, f * f * (3. - 2. * f))
+        });
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        for (z, &(z0, z1, fz)) in axis.iter().enumerate() {
+            for (y, &(y0, y1, fy)) in axis.iter().enumerate() {
+                for (x, &(x0, x1, fx)) in axis.iter().enumerate() {
+                    let row = |j, k| {
+                        let base = (k * period + j) * period;
+                        mix(lattice[base + x0], lattice[base + x1], fx)
+                    };
+                    let slice = |k| mix(row(y0, k), row(y1, k), fy);
+                    let v = mix(slice(z0), slice(z1), fz);
+                    if period == 32 {
+                        fine[index(x, y, z)] = v;
+                    } else {
+                        density[index(x, y, z)] += weight * v;
+                    }
+                }
+            }
         }
-        // Stretch the field over the whole range: the shader's thresholds
-        // assume values spread from 0 to 1.
-        ((sum / 0.9375 - 0.5) * 2.1 + 0.5).clamp(0., 1.)
     }
-    let size = NOISE_SIZE as i32;
-    let billow = |x: i32, y: i32| {
-        let at = IVec2::new(x, y).rem_euclid(IVec2::splat(size)).as_vec2() / size as f32;
-        cloud(at, [3, 6, 12, 24], 1)
-    };
-    let mut pixels = Vec::with_capacity(NOISE_SIZE * NOISE_SIZE * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let at = Vec2::new(x as f32, y as f32) / size as f32;
-            let slope = Vec2::new(
-                billow(x + 2, y) - billow(x - 2, y),
-                billow(x, y + 2) - billow(x, y - 2),
-            ) * 2.2;
-            let byte = |value: f32| (value.clamp(0., 1.) * 255.) as u8;
-            pixels.extend_from_slice(&[
-                byte(billow(x, y)),
-                byte(cloud(at, [8, 16, 32, 64], 40)),
-                byte(0.5 + slope.x),
-                byte(0.5 + slope.y),
-            ]);
+    let mut pixels = Vec::with_capacity(N * N * N * 4);
+    let byte = |v: f32| (255. * v.clamp(0., 1.)) as u8;
+    for z in 0..N {
+        for y in 0..N {
+            for x in 0..N {
+                let i = index(x, y, z);
+                let dx = density[index((x + 1) % N, y, z)] - density[index((x + N - 1) % N, y, z)];
+                let dz = density[index(x, y, (z + 1) % N)] - density[index(x, y, (z + N - 1) % N)];
+                pixels.extend_from_slice(&[
+                    byte(0.5 + (density[i] - 0.5) * 1.55),
+                    byte(fine[i]),
+                    byte(0.5 + dx * 2.),
+                    byte(0.5 + dz * 2.),
+                ]);
+            }
         }
     }
     let mut image = Image::new(
         Extent3d {
-            width: NOISE_SIZE as u32,
-            height: NOISE_SIZE as u32,
-            depth_or_array_layers: 1,
+            width: N as u32,
+            height: N as u32,
+            depth_or_array_layers: N as u32,
         },
-        TextureDimension::D2,
+        TextureDimension::D3,
         pixels,
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
@@ -221,9 +214,30 @@ fn noise_image() -> Image {
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
+        address_mode_w: ImageAddressMode::Repeat,
         ..ImageSamplerDescriptor::linear()
     });
     image
+}
+
+/// The bow wave parts smoke around a passing car and the wake rolls it
+/// upward behind the diffuser. Evaluate in car space to handle either heading.
+fn wake(point: Vec3, centre: Vec3, velocity: Vec3) -> Vec3 {
+    let offset = point - centre;
+    if offset.length_squared() > 196. || velocity.length_squared() < 64. {
+        return Vec3::ZERO;
+    }
+    let forward = velocity.normalize();
+    let side = Vec3::Y.cross(forward);
+    let across = offset.dot(side);
+    let behind = -offset.dot(forward);
+    let falloff = (1. - ((behind - 4.) / 8.).powi(2)).max(0.)
+        * (1. - (across / 3.3).powi(2)).max(0.)
+        * (1. - (offset.y / 3.).powi(2)).max(0.);
+    let strength = ((velocity.length() - 8.) / 55.).clamp(0., 1.) * falloff;
+    let lift = (behind * 0.12).clamp(0., 1.);
+    (side * (across * 1.8).tanh() * (1.6 - lift) + Vec3::Y * (0.4 + lift) + forward * lift * 1.7)
+        * strength
 }
 
 pub fn setup(
@@ -273,10 +287,10 @@ pub fn setup(
     let airborne = std::array::from_fn(|kind| {
         particles.add(ParticleMaterial {
             tint: TINTS[kind],
-            ambient: ambient(Weather::Clear).extend(if kind == Kind::Spark.index() {
-                1.
-            } else {
-                0.
+            ambient: ambient(Weather::Clear).extend(match kind {
+                0 => 0.,
+                3 => 1.,
+                _ => -1.,
             }),
             noise: noise.clone(),
             additive: kind == Kind::Spark.index(),
@@ -334,14 +348,20 @@ impl Particle {
     fn puff(&self, age: f32) -> Vec3 {
         // Warm smoke rises faster the longer it has been free of the tyre.
         let lift =
-            (self.puff_radius(age) - self.radius) * 0.55 + self.velocity.y * age + 0.22 * age * age;
-        // Turbulence: every puff wanders on its own slow eddy.
-        let phase = self.seed as f32 * 0.0246;
+            (self.puff_radius(age) - self.radius) * 0.55 + self.velocity.y * age + 0.12 * age * age;
+        // Keep neighbouring parcels together as the shared volume swirls.
+        let phase = self.origin.x * 0.045 + self.origin.z * 0.067;
         let eddy = Vec3::new(
             (phase * 7. + age * 2.3).sin() - (phase * 7.).sin(),
             0.35 * ((phase * 3. + age * 1.7).cos() - (phase * 3.).cos()),
             (phase * 11. + age * 1.9).cos() - (phase * 11.).cos(),
         ) * (0.28 * age.min(1.5));
+        let dust = self.kind != Kind::Smoke;
+        let lift = if dust {
+            (lift * 0.73 - 0.16 * age * age).max(0.025)
+        } else {
+            lift
+        };
         self.origin + self.drift(age) + Vec3::new(0.45, 0., 0.3) * age + Vec3::Y * lift + eddy
     }
 
@@ -505,9 +525,11 @@ fn shower(
         let particle = Particle {
             born,
             life: 0.3 + 0.75 * (roll(4) * roll(4)) as f64,
-            origin,
-            velocity: velocity * (0.55 + 0.4 * roll(5)) + kick,
-            radius: 0.012 + 0.012 * roll(6),
+            // Rewind the source along its trajectory too. Otherwise the
+            // entire shower starts on a common plane ahead of the skid.
+            origin: origin - velocity * (now - born) as f32,
+            velocity: velocity * (0.38 + 0.52 * roll(5)) + kick,
+            radius: 0.006 + 0.01 * roll(6).powi(2),
             growth: 0.,
             drag: 2.2 + 2.5 * roll(7),
             slope,
@@ -599,6 +621,7 @@ pub fn update(
     // Streaks are drawn as the camera sees them move, and it rides with the player.
     let player = &session.race.entrants[session.player].car;
     let camera_velocity = Vec3::new(player.velocity.x as f32, 0., player.velocity.y as f32);
+    let mut fading = Vec::new();
     let mut count = 0;
     let mut marks = 0;
     let mut sparks = 0;
@@ -631,7 +654,8 @@ pub fn update(
             Kind::Spark => {
                 let (position, velocity) = particle.spark(seconds);
                 let streak = velocity - camera_velocity;
-                let length = (streak.length() * STREAK_SHUTTER).clamp(0.05, 1.1);
+                let shutter = STREAK_SHUTTER * (0.46 + 0.54 * particle.seed as f32 / 255.);
+                let length = (streak.length() * shutter.min(seconds)).clamp(0.025, 1.05);
                 let along = streak.normalize_or(Vec3::Y);
                 *transform = Transform::from_translation(position - along * (length * 0.5))
                     .with_rotation(Quat::from_rotation_arc(Vec3::Y, along))
@@ -642,12 +666,36 @@ pub fn update(
                     });
             }
             _ => {
-                transform.translation = particle.puff(seconds);
+                let centre = particle.puff(seconds);
+                // Reserve faded, older parcels for reuse during sustained
+                // slides. New tyre contact takes priority over distant tails.
+                if age > 0.20 {
+                    let distance = centre.distance(player.position.as_vec3());
+                    fading.push((
+                        age / particle.life + f64::from(distance.min(75.)) / 75.,
+                        entity,
+                    ));
+                }
+                let mut shift = Vec3::ZERO;
+                if seconds > 0.04 {
+                    for e in &session.race.entrants {
+                        let v = e.car.velocity.as_vec2();
+                        shift += wake(centre, e.car.position.as_vec3(), Vec3::new(v.x, 0., v.y));
+                    }
+                }
+                transform.translation =
+                    centre + shift.clamp_length_max(2.4) * ((seconds - 0.04) * 5.).clamp(0., 1.);
                 transform.scale = Vec3::splat(if age < 0. {
                     1e-4
                 } else {
                     particle.puff_radius(seconds) * 2.
                 });
+                if age >= 0. {
+                    let flow = particle.velocity.with_y(0.);
+                    transform.rotation =
+                        Quat::from_rotation_arc(Vec3::X, flow.normalize_or(Vec3::X));
+                    transform.scale.x += (flow.length() * 0.16).min(3.5) * (-1.8 * seconds).exp();
+                }
             }
         }
     }
@@ -699,6 +747,7 @@ pub fn update(
         );
         sparks += burst;
     }
+    let mut ranked = false;
     // Player first so nearby traffic cannot consume its entire budget.
     let order = std::iter::once(session.player)
         .chain((0..session.race.entrants.len()).filter(|i| *i != session.player));
@@ -846,15 +895,32 @@ pub fn update(
             // At speed one puff per tick leaves gaps: lay extra ones back
             // along the path the tyre covered since the last tick.
             let puffs = previous.map_or(1, |previous| {
-                (previous.distance(origin) / 1.3).ceil().clamp(1., 2.) as usize
+                // Elongated parcels cover a longer stretch of the tyre trail.
+                // Avoid exhausting the whole budget in one four-wheel slide.
+                (previous.distance(origin) / 1.55).ceil().clamp(1., 4.) as usize
             });
             // A cool tyre only puffs now and then.
-            if smoke && noise(tick, entrant * 4 + index, 77) > 0.3 + 0.7 * heat {
+            if smoke
+                && !wheel.locked
+                && !wheel.spinning
+                && noise(tick, entrant * 4 + index, 77) > 0.3 + 0.7 * heat
+            {
                 continue;
             }
             for puff in 0..puffs {
                 if count >= budget {
-                    break;
+                    if entrant != session.player {
+                        break;
+                    }
+                    if !ranked {
+                        fading.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        ranked = true;
+                    }
+                    let Some((_, oldest)) = fading.pop() else {
+                        break;
+                    };
+                    commands.entity(oldest).despawn();
+                    count -= 1;
                 }
                 let roll = |channel: usize| noise(tick, entrant * 16 + index * 4 + puff, channel);
                 let back = puff as f32 / puffs as f32;
@@ -865,12 +931,12 @@ pub fn update(
                 let forward = car.forward();
                 let forward = Vec3::new(forward.x as f32, 0., forward.y as f32);
                 let carried = if wheel.spinning {
-                    velocity * 0.12 - forward * (1.5 + 2.5 * roll(2))
+                    velocity * 0.12 - forward * (2.8 + 3.0 * roll(2))
                 } else {
                     velocity * if smoke { 0.3 } else { 0.22 }
                 };
                 let particle = Particle {
-                    born: now - (back as f64 + roll(3) as f64 * 0.3) / RATE,
+                    born: now - (back as f64 + roll(3) as f64 * 0.08) * elapsed.min(0.12) as f64,
                     life: if smoke {
                         (1.5 + 1.3 * roll(4) as f64) * (0.4 + 0.6 * heat as f64)
                     } else {
@@ -879,14 +945,14 @@ pub fn update(
                     origin,
                     velocity: carried
                         + side * 1.1
-                        + Vec3::Y * if smoke { 0.35 + 0.5 * roll(5) } else { 0.15 },
-                    radius: 0.2 + 0.1 * roll(6),
+                        + Vec3::Y * if smoke { 0.16 + 0.32 * roll(5) } else { 0.15 },
+                    radius: 0.27 + 0.06 * roll(6),
                     growth: if smoke {
                         (3.6 + 1.6 * roll(7)) * (0.3 + 0.7 * heat)
                     } else {
                         2.4
                     },
-                    drag: 2.6,
+                    drag: if smoke && wheel.spinning { 1.55 } else { 2.6 },
                     slope: Vec2::ZERO,
                     seed: (roll(8) * 255.) as u8,
                     strength: (strength * 255.) as u8,
@@ -1049,6 +1115,15 @@ mod tests {
     }
 
     #[test]
+    fn wake_parts_smoke_and_decays_with_distance() {
+        let deflect = |x, z| wake(Vec3::new(x, 0., z), Vec3::ZERO, Vec3::Z * 65.);
+        assert!(deflect(-0.6, -2.).x < 0. && deflect(0.6, -2.).x > 0.);
+        assert!(deflect(0., -4.).y > deflect(0., 2.).y);
+        assert_eq!(deflect(0., -18.), Vec3::ZERO);
+        assert_eq!(wake(Vec3::X, Vec3::ZERO, Vec3::ZERO), Vec3::ZERO);
+    }
+
+    #[test]
     fn noise_is_repeatable_spread_and_tiles() {
         assert_eq!(noise(7, 3, 1), noise(7, 3, 1));
         let values: Vec<f32> = (0..200).map(|index| noise(11, index, 0)).collect();
@@ -1057,8 +1132,8 @@ mod tests {
         assert!(values.iter().all(|value| (0. ..=1.).contains(value)));
         let image = noise_image();
         let data = image.data.as_ref().unwrap();
-        assert_eq!(data.len(), NOISE_SIZE.pow(2) * 4);
-        // The sheet tiles: opposite edges differ no more than neighbours do.
+        assert_eq!(data.len(), NOISE_SIZE.pow(3) * 4);
+        // The volume tiles. Opposite edges are adjacent voxels.
         for row in 0..NOISE_SIZE {
             let left = data[row * NOISE_SIZE * 4] as i32;
             let right = data[(row * NOISE_SIZE + NOISE_SIZE - 1) * 4] as i32;

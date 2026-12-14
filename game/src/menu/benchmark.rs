@@ -253,8 +253,8 @@ mod tests {
     #[test]
     fn menu_launch_uses_selected_settings_and_the_normal_cli_contract() {
         let mut draft = Options::parse(std::iter::empty()).unwrap();
-        draft.track = if cfg!(feature = "exp") { "cota" } else { "spa" }.into();
-        draft.car = "gen22".into();
+        draft.track = "spa".into();
+        draft.car = "gen26".into();
         draft.team = "ferrari".into();
         draft.driver = "leclerc".into();
         draft.camera = Mode::Cockpit;
@@ -267,7 +267,7 @@ mod tests {
         let parsed =
             Options::parse(args.into_iter().map(|arg| arg.into_string().unwrap())).unwrap();
         assert_eq!(parsed.track, draft.track);
-        assert_eq!(parsed.car, "gen22");
+        assert_eq!(parsed.car, "gen26");
         assert_eq!(parsed.team, draft.team);
         assert_eq!(parsed.driver, draft.driver);
         assert_eq!(parsed.camera, Mode::Cockpit);

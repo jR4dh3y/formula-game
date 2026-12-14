@@ -1,23 +1,16 @@
 # Formula Game — F1 Racecraft
 
-A formula-style racing game built with Rust and Bevy. Race at Spa-Francorchamps
-with the 2022 ground-effect GEN22 or legacy RB6, configurable driving aids, AI opponents, and three camera views.
+A Rust and Bevy racing game focused on GEN26 cars at Spa-Francorchamps, with configurable driving aids, AI opponents and three camera views.
 
 ![Previous modern-car build at Spa-Francorchamps in chase view](docs/screenshots/spa-chase.png)
 
 ## Download and play
 
-Download the [latest release](https://github.com/jR4dh3y/formula-game/releases/latest).
-Each release includes three self-contained x86-64 builds: a portable Windows
-`.exe`, a recommended Linux AppImage with Spa, and an experimental Linux
-AppImage that also enables Silverstone, Bahrain, and COTA. Game assets, both
-cars, audio, fonts, and required runtime files are baked into the downloads;
-players do not need Rust or a separate assets folder. `SHA256SUMS` contains the
-checksums for all three builds.
+The [published releases](https://github.com/jR4dh3y/formula-game/releases/latest) may predate the Spa-only build. For the current terrain and GEN26 field, follow the source build instructions below.
 
 Linux builds require a desktop on kernel 6.1 or newer and a Vulkan-capable GPU
 with a working system driver. The Windows build requires 64-bit Windows 10/11,
-a Vulkan-capable GPU with its current driver, and 500 MB of temporary space.
+a Vulkan-capable GPU with its current driver, and 1.5 GB of temporary space.
 See [the Windows build guide](tools/package/WINDOWS.md) for launcher details.
 
 Pushing a version tag such as `v0.1.1` after updating the workspace version in
@@ -25,8 +18,7 @@ Pushing a version tag such as `v0.1.1` after updating the workspace version in
 Release. The build workflow can also be run manually to produce downloadable
 workflow artifacts without publishing a release.
 
-Replace `VERSION` below with the version in the downloaded filename. Use
-`-exp-linux` for the experimental build.
+Replace `VERSION` with the version in the downloaded filename.
 
 ```sh
 chmod +x F1-Racecraft-VERSION-linux-x86_64.AppImage
@@ -38,7 +30,7 @@ download with `sha256sum --check --ignore-missing SHA256SUMS`.
 
 ## What you can do
 
-- Drive the V8-era RB6 or modern GEN22 against up to 15 AI opponents.
+- Race GEN26 at Spa against up to 15 AI opponents.
 - Set race length, grid position, tyres, and front/rear wings.
 - Choose Beginner, Balanced, or Unassisted driving, with separate steering, braking, traction, and stability aids.
 - Switch between cockpit, TV pod, and chase cameras, and save camera positions per car.
@@ -47,16 +39,16 @@ download with `sha256sum --check --ignore-missing SHA256SUMS`.
 
 **Start here:** choose your car in Game play → Car setup, leave Beginner aids enabled, and
 select Start race. Hold **W** to accelerate, use **A/D** to steer and **S** to brake.
-**Esc** opens the pause menu; **C** cycles cameras; **R** recovers the car;
-**F** (gamepad **B**) opens DRS when the badge above the dash is outlined green.
+**F** (gamepad **B**) requests overtake or boost.
+**Esc** opens the pause menu. **C** cycles cameras and **R** recovers the car.
 
-## Screenshots
+## Earlier builds
 
 RB6 cockpit at Spa, captured from the normal AppImage:
 
 ![RB6 cockpit and steering-wheel dashboard at Spa](docs/screenshots/spa-cockpit.png)
 
-Race setup in the normal Spa-only build:
+Race setup in an earlier Spa-only build:
 
 ![Race setup with Spa and both car choices](docs/screenshots/race-setup.png)
 
@@ -74,13 +66,13 @@ AI takeover, local prediction and a headless UDP/WebSocket server.
 [setup, platform packages and verification limits](docs/multiplayer.md).
 
 ```sh
-cargo run --release -p f1-the-game -- --assets ./assets --car rb6 --host 7777 --name Alice
-cargo run --release -p f1-the-game -- --assets ./assets --car rb6 --join 192.168.1.20:7777 --name Bob
+cargo run --release -p f1-the-game -- --assets ./assets --car gen26 --host 7777 --name Alice
+cargo run --release -p f1-the-game -- --assets ./assets --car gen26 --join 192.168.1.20:7777 --name Bob
 ```
 
 ## Development
 
-A Bevy 0.20 racing game with a deterministic 360 Hz simcade simulation. Select a circuit, car and driving aids from the in-game menu, then race against up to 15 AI drivers. The default GEN22 field uses the 2022 teams and drivers; the legacy RB6 field matches the V8-era sound and proportions. The simulation includes manual gearing, tyre temperature and wear, wing setup, slipstream, dirty air, car contacts, track collisions, timing and results.
+The Bevy 0.20 client runs a deterministic 360 Hz simulation.
 
 ### Run from source
 
@@ -90,22 +82,22 @@ Install Rust 1.97.1 or newer and your platform's Bevy build dependencies. On Lin
 cargo run -p f1-the-game -- --assets /path/to/assets --auto-gears
 ```
 
-The generated assets are separate from this repository. [Download the complete assets ZIP](https://github.com/jR4dh3y/formula-game/releases/download/assets-68ae3a48b726ffa5/f1-racecraft-assets.zip) using this permanent link. Extract the ZIP into the repository root to create `./assets`, or point `--assets` at an existing converted asset tree; team liveries ship separately: [download the liveries ZIP](https://github.com/jR4dh3y/formula-game/releases/download/liveries-0a14081c2385c999/f1-racecraft-liveries.zip) (SHA-256 `0a14081c2385c99923169c91a1daadd8a3e28d632bde82e104bf025c29c7c911`) and extract it into the repository root as well, so it lands in `assets/cars/gen22/liveries/`. Release builds overlay it automatically. Asset tree:
+The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP with the following paths, pinned by the repository variables `SPA_GEN26_ARCHIVE_URL` and `SPA_GEN26_ARCHIVE_SHA256`.
 
 ```text
 assets/
   tracks/spa/{track.json,collision.bin,visual.glb}
-  cars/gen22/{car.json,car.glb,car_lod1.glb,car_lod2.glb,teams.json}
-  cars/rb6/{car.json,car.glb}
+  cars/gen26/{car.json,car.glb,car_lod1.glb,teams.json}
+  cars/gen26/teams/<team>/{car.json,car.glb,car_lod1.glb}
 ```
 
-`tools/track/convert_spa.py` converts the upstream Spa track; `tools/car/prepare_car.py` prepares car models through Blender. Their module docstrings describe the source formats and arguments. The game uses the glTF files directly through Bevy. Car scenes must contain `body`, `wheel_fl`, `wheel_fr`, `wheel_rl` and `wheel_rr` nodes, with wheel pivots at their centres. The simulation and assets use +Z forward, +Y up, +X left, in metres.
+The game loads glTF directly through Bevy. Simulation coordinates are +Z forward, +Y up and +X left, in metres.
 
-Normal launches open Game play with the Track tab selected. Choose the circuit, laps, AI field, grid slot, tyres and wings there. Open its Car setup tab to choose the car, team and driver by name, then select Start race. Track and Car setup show the circuit outline with a live car preview beneath it. The race waits for its scenes to load before starting the countdown. `--quick-race` skips the menu using the CLI configuration; `--frames` also skips it for capture/testing. GEN22 uses a shared car model with installed team and driver liveries. Missing artwork falls back to neutral paint. Team and driver selections also control race identities and HUD colours. Use `--car gen22 --team ferrari --driver leclerc` to choose a 2022 entry, or `--car rb6` for a legacy race. `--car gen26` races the 2026-regulation car when `assets/cars/gen26` is installed (`tools/build_assets.sh cars` builds the base car from `2026-redbull-rb22.zip`; `tools/car/build_gen26.sh <dir>` builds each team's own car from its Sketchfab GLB, and the grid then races in team cars). It has no DRS: its wings switch into a low-drag straight mode by themselves on every long straight and close for braking or corners. A 4 MJ battery drives a 350 kW MGU-K that tapers off above 290 km/h and recharges under braking, off the throttle and by super clipping. F (gamepad B) is the overtake button: within a second of the car ahead at an overtake detection point it engages overtake mode (+0.5 MJ and full power to 337 km/h); anywhere else it toggles a boost that spends the battery until you brake. Overtake mode spends only its own allowance at full power. H (gamepad D-pad down) toggles harvest mode: no deployment and heavy super clipping at full throttle above 120 km/h, to refill the battery; it ends by itself when the battery is full. The HUD's DRS lamp becomes the battery gauge. `cargo test --release -p racecraft-sim --test era_probe -- --ignored --nocapture` compares lap time, top speed and energy per lap for all three eras on the installed circuits. **Drift mode** (`--drift`, or Mode → Drift in the menu) puts a 260 kW drift-build Mahindra Thar Roxx on the generated Racecraft Drift Park. Traction and stability control and the line guidance are off; Space (gamepad D-pad left) is the handbrake. Slides between 12° and 110° above 25 km/h score points by angle and speed; linking slides raises a multiplier up to x5, a chain banks after 1.2 s straight, and a spin, a wall or the grass loses it. `tools/track/generate_drift.py` builds the park; `THAR_SOURCE=<glb> tools/build_assets.sh cars` converts the car. `cargo test --release -p racecraft-sim --test drift_probe -- --ignored --nocapture` checks its drift envelope headlessly. Team and driver default to the first team and its first driver in `teams.json`; `--car rb22` remains a deprecated alias for `gen22`. Run `cargo run -p f1-the-game -- --help` for the full CLI.
+Choose laps, AI field, grid slot, tyres and wings in Game play. In Car setup, select a team and driver. Use `--quick-race --team ferrari --driver leclerc` to skip the menu. GEN26 has no DRS. its wings switch into a low-drag straight mode by themselves on every long straight and close for braking or corners. A 4 MJ battery drives a 350 kW MGU-K that tapers off above 290 km/h and recharges under braking, off the throttle and by super clipping. F (gamepad B) is the overtake button: within a second of the car ahead at an overtake detection point it engages overtake mode (+0.5 MJ and full power to 337 km/h); anywhere else it toggles a boost that spends the battery until you brake. Overtake mode spends only its own allowance at full power. H (gamepad D-pad down) toggles harvest mode: no deployment and heavy super clipping at full throttle above 120 km/h, to refill the battery; it ends by itself when the battery is full. The HUD's DRS lamp becomes the battery gauge.
 
-**Spa is the only supported circuit in normal builds.** Other track assets are hidden from the menu and rejected by `--track`. To enable unfinished circuits for development, build or run with the opt-in Cargo feature: `cargo run --release -p f1-the-game --features exp -- --assets ./assets`. Experimental builds discover converted circuits such as Silverstone, Bahrain and COTA; deferred Nürburgring assets remain unavailable until their conversion is repaired. The ignored `assets` symlink points at the original asset tree for convenient local launching.
+Sun shadows cover 120 m on Low, 240 m on Medium, 320 m on High and 480 m on Ultra. The custom range extends to 600 m. Medium and above use four overlapping cascades.
 
-High keeps temporal anti-aliasing, two sun-shadow cascades with a close first cascade,
+High keeps temporal anti-aliasing, four sun-shadow cascades,
 contact shadows, bloom, speed-scaled motion blur, runtime asphalt grain/roughness,
 faint rubber on the racing line, and wheel smoke, grass/gravel dust, skid marks and
 compression sparks. Medium drops bloom and motion blur and uses smaller effect
@@ -167,7 +159,7 @@ folder under `$XDG_CACHE_HOME/f1-racecraft/benchmarks` (or
 `~/.cache/f1-racecraft/benchmarks`). Sound is muted during the test.
 
 ```sh
-cargo run --release -p f1-the-game -- --assets ./assets --track spa --car rb6 \
+cargo run --release -p f1-the-game -- --assets ./assets --track spa --car gen26 \
   --camera chase --size 1920x1080 --graphics high --mute \
   --benchmark "$HOME/.cache/racecraft-baseline" --benchmark-seed 24301
 ```
@@ -199,17 +191,12 @@ process and report, and checks that the original race stays paused and intact.
 ## Portable Linux build
 
 `CARGO_BUILD_JOBS=3 python3 tools/package/build_appimage.py` builds a single
-`dist/F1-Racecraft-2.0.0-linux-x86_64.AppImage` containing the game, both cars,
+`dist/F1-Racecraft-2.0.0-linux-x86_64.AppImage` containing the game, GEN26,
 Spa, sound, fonts and runtime libraries. Send that file;
 players do not need Rust, the repository, separate assets or FUSE installed.
 They need an x86-64 Linux desktop (kernel 6.1+) and a working Vulkan GPU driver. The image
 automatically extracts and runs when mounting is unavailable. See
 [packaging notes](tools/package/README.md) for controls, rebuilding and provenance.
-
-For an experimental package containing the other converted tracks, run
-`CARGO_BUILD_JOBS=3 python3 tools/package/build_appimage.py --exp`. This compiles
-with `--features exp` and writes `dist/F1-Racecraft-2.0.0-exp-linux-x86_64.AppImage`.
-Normal packaging always builds without `exp` and includes only Spa.
 
 ## Controls
 
@@ -229,34 +216,9 @@ Normal packaging always builds without `exp` and includes only Spa.
 | Frame-rate readout | F3 | — |
 | Quit | Quit game in menu, or window close | Window close |
 
-There are exactly three camera modes: seated cockpit, TV pod above the driver's head, and third-person chase. Use 1 / 2 / 3, C, or the Camera page. Free look works in all three and eases back ahead when released: the chase camera swings round the car, and the cockpit view turns the driver's head, leans out to the side and, turned right round, rises over the roll hoop to see behind. F4 pauses the race with a live camera preview: adjust height, forward position, pitch, field of view, vibration and horizon stabilization. Positions save separately for RB6 and GEN22. Camera cuts reset temporal history; chase smoothing accounts for car velocity to avoid trailing farther behind at speed. `--manual-gears` disables automatic shifting. Keyboard steering and brake pressure are smoothed; gamepad steering has a deadzone and response curve.
+There are exactly three camera modes: seated cockpit, TV pod above the driver's head, and third-person chase. Use 1 / 2 / 3, C, or the Camera page. Free look works in all three and eases back ahead when released: the chase camera swings round the car, and the cockpit view turns the driver's head, leans out to the side and, turned right round, rises over the roll hoop to see behind. F4 pauses the race with a live camera preview: adjust height, forward position, pitch, field of view, vibration and horizon stabilization. Camera adjustments persist between sessions. Camera cuts reset temporal history; chase smoothing accounts for car velocity to avoid trailing farther behind at speed. `--manual-gears` disables automatic shifting. Keyboard steering and brake pressure are smoothed; gamepad steering has a deadzone and response curve.
 
-The RB6 and GEN22 cockpit steering wheels turn with the interpolated front-wheel steering angle, including steering assistance, at a 6:1 ratio. GEN22 uses the named `steering_wheel` node, including its live LCD and LEDs; RB6 keeps its legacy wheel and screen pod.
-
-GEN22 opponents use exterior-only near and distant models. The player alone carries
-the full source steering wheel and cockpit controls. The full player geometry
-remains visible; a sun-only LOD1 proxy casts its shadow,
-and opponents use LOD2 shadow proxies when available. Triangle indices are
-reordered once on load to reuse GPU vertex work without reducing geometry.
-Opponent meshes crossfade around 40 m; older asset packages without `car_lod2.glb` use LOD1 throughout.
-
-On GEN22, press F or gamepad East to press the DRS cap with the driver's left thumb, even when DRS is unavailable. The wheel LCD uses the HUD's DRS states: dim when unavailable, outlined green when ready, solid green while open. Braking closes the flap. Button and dial legends retain their source UVs independently of the live LCD.
-
-DRS follows the modern rules. Each circuit gets up to two zones, found from its
-longest straights that end in a braking corner (at Spa: Kemmel into Les Combes,
-and the pit straight into La Source). From lap 2, a car within one second of the
-car ahead at a zone's detection point may open the flap in that zone with F
-(gamepad B). AI cars use it whenever it is earned. Braking or leaving the zone
-closes it. An open flap removes about 10% of the car's drag and some rear
-downforce. The 2010 RB6 predates DRS and has none.
-
-**DRS anywhere** (Game play → Driving assistance, or `--drs-anywhere`) drops the zone and
-one-second rules for your car: F opens the flap anywhere on track from the
-start, and braking still closes it. AI cars keep to the race rules. The
-setting is saved with your other aids.
-
-GEN22 retains original per-part UVs and baked ambient occlusion, with neutral body paint. The player model retains a detailed cockpit with distinct carbon, brass, anodized metal, coloured controls and stickers. Opponents use a lighter mesh with projected normal maps. See [the asset contract](docs/gen22-car.md) for source preparation, rebuilds and comparison renders.
-
+The steering wheel turns with the interpolated steering angle. The player car uses a detailed cockpit and opponents use lighter models.
 
 The HUD includes the timing tower, lap times, countdown lights, race messages, shift lights, speed, pedals, tyre temperatures/wear, lock-up/sliding indicators, aero effects, minimap and results.
 
@@ -266,7 +228,7 @@ The minimap setting is independent: **Full circuit** shows the whole field; **Ne
 
 ## Engine sound
 
-The engine voices are synthesized in real time from cylinder firing pulses, exhaust-pipe resonances and intake noise. The RB6 defaults to a high-revving flat-plane V8; the GEN22 uses a V6 turbo hybrid with turbo spool, lift-off chatter and electric whine. The **Audio** settings tab also offers a Ferrari-inspired V12 voice on either car. These are stylized procedural interpretations, not recordings of specific Ferrari engines. Sound overrides map the car's idle-to-redline range onto the chosen voice without changing its physics.
+The engine voices are synthesized in real time from cylinder firing pulses, exhaust-pipe resonances and intake noise. GEN26 uses a V6 turbo hybrid with turbo spool, lift-off chatter and electric whine. The **Audio** settings tab also offers a Ferrari-inspired V12 voice on either car. These are stylized procedural interpretations, not recordings of specific Ferrari engines. Sound overrides map the car's idle-to-redline range onto the chosen voice without changing its physics.
 
 The mix adds the three nearest rivals with stereo placement, distance filtering and Doppler shift, plus tyre scrub/lock-up squeal, wind, kerb and off-road rumble, drivetrain whine and collision thumps. Cockpit and external views have different balances. A gentle presence dip, stereo-linked compression and soft limiting control harshness and leave output headroom. Saved sliders control master volume, your engine, other cars and effects. Press M to mute; pause and mute fade smoothly, and `--mute` starts muted.
 
@@ -295,11 +257,9 @@ F1_TEST_ASSETS=/path/to/assets cargo test -p racecraft-sim --test spa -- --nocap
 cargo run -p f1-the-game -- --assets /path/to/assets --frames 180 --capture /tmp/f1-bevy.png
 # Full renderer check with injected controls, camera editor and twelve screenshots:
 F1_TEST_ASSETS=/path/to/assets cargo test -p f1-the-game rendered_game_flows -- --ignored --nocapture
-# GEN22 direct-template player and opponent LOD1/LOD2 review, thirteen captures:
-F1_TEST_ASSETS=/path/to/assets cargo test -p f1-the-game rendered_car_review -- --ignored --nocapture
-# GEN22 DRS key presses, thumb/cap release, both LODs and eight cockpit captures:
-F1_TEST_ASSETS=/path/to/assets cargo test -p f1-the-game rendered_wheel_drs_controls -- --ignored --nocapture
-# Real menu pointer input, live aids, Spa race launches and both car models:
+# Render one full Spa lap and test recovery on a Vulkan display
+F1_TEST_ASSETS=/path/to/assets F1_TEST_TRACK=spa F1_TEST_OUTPUT=/tmp/spa-proof cargo test -p f1-the-game rendered_track_lap -- --ignored --nocapture
+# Check menu input, live aids and Spa race launches
 F1_TEST_ASSETS=/path/to/full/original/assets cargo test -p f1-the-game rendered_menu_and_track_selection -- --ignored --nocapture
 F1_TEST_ASSETS=/path/to/assets cargo test -p f1-the-game --test cli_exit -- --ignored --nocapture
 
@@ -309,7 +269,7 @@ cargo test -p f1-the-game live_engine_playback -- --ignored --nocapture
 
 Capture counts frames after scene loading and exits after writing the image. Missing assets and screenshot-write errors return a failing exit code. Spa integration tests print a skip notice when no generated assets are available; use `F1_TEST_ASSETS` to run them against an external tree.
 
-The ignored renderer tests need a Vulkan-capable display. The gameplay check verifies scene hierarchy, car materials, driving, all three cameras, pause/resume and recovery, and writes grid/cockpit/onboard/paused/racing/results screenshots plus both instrument layouts and both map modes under `/tmp/f1-bevy-proof`. Its results screenshot uses a forced finish state; race completion is covered by the simulation tests. The menu check clicks actual egui tabs, aid presets, both HUD/map selectors and Start, switches through Spa and both cars (all four circuits with `--features exp`), checks that old scene roots are removed, and confirms live aid changes while paused. Set `F1_TEST_OUTPUT` to choose a capture directory. `tools/verify_hud.sh` runs these checks on an isolated Weston/XWayland display and captures landscape and tall-window layouts; it requires Weston and a Vulkan-capable GPU. The Spa AI integration race passes its lap-time ceiling (best ~125 s from a standing start; ~116 s flying laps).
+The ignored renderer tests need a Vulkan-capable display and converted assets.
 
 The CLI exit test launches separate game processes, quits after 1 and 12 frames, captures the first frame, and checks a failed screenshot write. Pipeline compilation runs on Bevy's render thread to prevent early shutdown racing a background GPU compiler worker. First-use pipeline compilation can block a frame; this avoids the reproduced NVIDIA teardown crash.
 
@@ -344,11 +304,7 @@ SF-26, W17, MCL40, AMR26, FW48, VF-26, R26 and MAC-26, each licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and listed in
 [tools/car/gen26_teams.json](tools/car/gen26_teams.json). They are converted
 for the game: wheels and the rear-wing flap split into their own nodes, and
-opponent copies decimated with textures capped at 2048 px. The drift-mode car is built from
-["Mahindra - Thar Roxx"](https://sketchfab.com/3d-models/mahindra-thar-roxx-f85210fe98774b7fab1199d8ee151ead)
-by ansari_studios, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/),
-converted for the game (scaled to metres, wheels split into their own nodes).
-The drift park is generated by the repository's own tooling. The bundled font uses the [SIL Open Font License](game/fonts/OFL.txt).
+opponent copies decimated with textures capped at 2048 px. The bundled font uses the [SIL Open Font License](game/fonts/OFL.txt).
 AppImages include runtime package metadata and applicable license texts; see the
 [packaging notes](tools/package/README.md).
 

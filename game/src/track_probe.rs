@@ -18,13 +18,15 @@ use std::{
 fn rendered_track_lap() {
     let root = std::env::var("F1_TEST_ASSETS").unwrap();
     let track = std::env::var("F1_TEST_TRACK").unwrap();
-    assert!(matches!(track.as_str(), "silverstone" | "bahrain" | "cota"));
+    assert!(Options::track_enabled(&track));
     let options = Options::parse(
         [
             "--assets",
             &root,
             "--track",
             &track,
+            "--graphics",
+            "high",
             "--opponents",
             "0",
             "--grid",
@@ -125,6 +127,7 @@ fn advance(
     mut session: ResMut<Session>,
     mut probe: ResMut<Probe>,
     mut exit: MessageWriter<AppExit>,
+    sun: Single<(&DirectionalLight, &bevy::light::CascadeShadowConfig), With<sky::Sun>>,
     decals: Query<(
         &bevy::gltf::GltfMaterialName,
         Option<&bevy::light::NotShadowCaster>,
@@ -135,18 +138,38 @@ fn advance(
     }
     probe.frame += 1;
     if probe.frame == 1 {
-        let mut count = 0;
+        let (light, cascades) = *sun;
+        assert!(light.shadow_maps_enabled);
+        assert_eq!(cascades.bounds.len(), 4);
+        assert!((cascades.bounds[3] - 320.).abs() < 0.01);
+        assert!(cascades.overlap_proportion > 0.);
+        let mut foliage = [0; 4];
         for (name, no_shadow) in &decals {
-            if name.0.trim_start_matches("ground:").starts_with("decal:") {
-                assert!(
-                    no_shadow.is_some(),
-                    "track decal must not cast shadows: {}",
-                    name.0
-                );
-                count += 1;
+            match name.0.as_str() {
+                "verge" => {
+                    assert!(no_shadow.is_some());
+                    foliage[0] += 1;
+                }
+                "undergrowth" | "canopy" | "trunk" => {
+                    assert!(no_shadow.is_none());
+                    let index = match name.0.as_str() {
+                        "undergrowth" => 1,
+                        "canopy" => 2,
+                        _ => 3,
+                    };
+                    foliage[index] += 1;
+                }
+                other if other.trim_start_matches("ground:").starts_with("decal:") => {
+                    assert!(no_shadow.is_some(), "track decal casts shadows: {other}");
+                }
+                _ => {}
             }
         }
-        assert!(count > 0, "converted track has no marked decals");
+        info!(
+            "SPA_LANDSCAPE cascades={:?} batches={foliage:?}",
+            cascades.bounds
+        );
+        assert!(foliage.into_iter().all(|count| count > 0));
     }
     assert!(probe.frame < 3000, "map probe stalled");
     session.paused = true;

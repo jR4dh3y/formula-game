@@ -75,6 +75,56 @@ fn heights(size: u32) -> Vec<f32> {
         .collect()
 }
 
+fn braking_board(name: &str) -> bool {
+    matches!(
+        name,
+        "back-sign" | "turn50l" | "turn50r" | "turn100l" | "turn100r" | "turn150l" | "turn150r"
+    )
+}
+
+// Spa uses intersecting cutouts for each tree. Light the crown consistently
+// from either side so the crossing planes don't appear as dark vertical seams.
+fn shade_verge(mesh: &mut Mesh, tree: bool) {
+    let Some(points) = mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .and_then(|v| v.as_float3())
+    else {
+        return;
+    };
+    let colours: Vec<[f32; 4]> = if tree {
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            return;
+        };
+        uv.iter()
+            .map(|[_, v]| {
+                let light = 1. - 0.62 * v.clamp(0., 1.);
+                [light * 0.84, light, light * 0.91, 1.]
+            })
+            .collect()
+    } else {
+        points
+            .iter()
+            .map(|[x, _, z]| {
+                let patch = (x * 0.14 + z * 0.06).sin() * (z * 0.22 - x * 0.08).cos();
+                let light = 0.76 + 0.15 * patch + 0.065 * (x * 0.55 + z * 0.37).sin();
+                [light * 0.82, light, light * 0.91, 1.]
+            })
+            .collect()
+    };
+    if tree {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0_f32, 1., 0.]; colours.len()]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
+}
+
+fn asphalt(name: &str) -> bool {
+    (name.contains("road") || name.contains("asph") || name.contains("tarmac"))
+        && !name.contains("grass")
+        && !name.contains("wall")
+}
+
 pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let size = 256_u32;
     let mut normal = Vec::new();
@@ -85,8 +135,8 @@ pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         for x in 0..size {
             let h = height(x, y, size);
             let n = Vec3::new(
-                (h - height((x + 1) % size, y, size)) * 0.6,
-                (h - height(x, (y + 1) % size, size)) * 0.6,
+                (h - height((x + 1) % size, y, size)) * 0.9,
+                (h - height(x, (y + 1) % size, size)) * 0.9,
                 1.,
             )
             .normalize();
@@ -154,9 +204,27 @@ pub fn prepare(
     let enabled = frontend.video.surface_detail;
     let changed = *applied != Some(enabled);
     *applied = Some(enabled);
+    let mut calibrated = std::collections::HashSet::new();
     for (entity, name, handle, mesh_handle) in &surfaces {
         let name = name.0.to_ascii_lowercase();
-        if !name.starts_with("ground:") && !name.starts_with("kerb:") {
+        let tree = name.starts_with("tree") && name.ends_with("_n");
+        if tree || name == "ground:spa-grass" {
+            let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) else {
+                continue;
+            };
+            shade_verge(&mut mesh, tree);
+        }
+        if !name.starts_with("ground:")
+            && !name.starts_with("kerb:")
+            && !tree
+            && !matches!(
+                name.as_str(),
+                "canopy" | "woodland" | "undergrowth" | "verge" | "foothills" | "race_flag"
+            )
+            && crate::trackside::crowd_range(&name).is_none()
+            && !braking_board(&name)
+            && !name.starts_with("logo-")
+        {
             commands.entity(entity).insert(Ready);
             continue;
         }
@@ -166,8 +234,7 @@ pub fn prepare(
         originals
             .entry(handle.0.id())
             .or_insert_with(|| (name.clone(), material.clone()));
-        let asphalt = name.contains("road") || name.contains("asphalt");
-        if asphalt && enabled {
+        if asphalt(&name) && enabled {
             let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) else {
                 continue;
             };
@@ -185,7 +252,9 @@ pub fn prepare(
                 mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
             }
         }
-        if let Some((name, original)) = originals.get(&handle.0.id()) {
+        // Thousands of stand rows can point at the same fabric material.
+        if calibrated.insert(handle.0.id()) {
+            let (name, original) = &originals[&handle.0.id()];
             if let Some(mut material) = materials.get_mut(&handle.0) {
                 *material = calibrate(name, original, &detail, enabled);
             }
@@ -211,25 +280,245 @@ fn calibrate(
     enabled: bool,
 ) -> StandardMaterial {
     let mut m = original.clone();
+    if braking_board(name) {
+        // Front and back are coincident quads with opposite winding.
+        m.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        m.double_sided = false;
+        m.perceptual_roughness = 0.88;
+        m.reflectance = 0.22;
+        return m;
+    }
+    if crate::trackside::crowd_range(name).is_some() {
+        // Matte fabric and skin. Hard white glints on the coarse heads
+        // otherwise flash as the specular vector traverses each facet.
+        m.perceptual_roughness = 0.97;
+        m.reflectance = 0.12;
+        m.metallic = 0.;
+        return m;
+    }
+    if name == "race_flag" {
+        m.double_sided = true;
+        m.cull_mode = None;
+        m.perceptual_roughness = 0.91;
+        return m;
+    }
+    if name == "foothills" {
+        // The distant forest, hills and the circuit share a single haze curve.
+        m.fog_enabled = true;
+        m.reflectance = 0.1;
+        return m;
+    }
+    if matches!(name, "canopy" | "woodland" | "undergrowth" | "verge") {
+        // The crown is a closed volume. Leaves and blades have two visible faces.
+        let crown = matches!(name, "canopy" | "woodland");
+        m.double_sided = !crown;
+        m.cull_mode = crown.then_some(bevy::render::render_resource::Face::Back);
+        m.perceptual_roughness = 0.94;
+        // Let low afternoon sun reach the backs of leaves and grass.
+        // The distant woodland uses baked crown colours instead.
+        m.diffuse_transmission = match name {
+            "canopy" if enabled => 0.13,
+            "undergrowth" | "verge" if enabled => 0.29,
+            _ => 0.,
+        };
+        m.reflectance = 0.14;
+        m.base_color = Color::linear_rgb(0.83, 0.82, 0.67);
+        m.alpha_mode = if crown {
+            AlphaMode::Mask(0.49)
+        } else {
+            AlphaMode::Opaque
+        };
+        return m;
+    }
+    if name.starts_with("tree") {
+        m.double_sided = false;
+        m.cull_mode = None;
+        m.perceptual_roughness = 1.;
+        m.reflectance = 0.15;
+        m.alpha_mode = AlphaMode::Mask(0.38);
+        return m;
+    }
+    if name.starts_with("logo-") {
+        m.perceptual_roughness = 0.82;
+        m.reflectance = 0.24;
+        m.base_color = m.base_color.darker(0.12);
+    }
     if !enabled {
         return m;
     }
-    if name.contains("road") || name.contains("asphalt") {
+    if asphalt(name) {
         m.normal_map_texture = Some(detail.normal.clone());
         m.normal_map_channel = UvChannel::Uv1;
         m.metallic_roughness_texture = Some(detail.roughness.clone());
         m.metallic_roughness_channel = UvChannel::Uv1;
-        m.perceptual_roughness = 0.7;
+        m.base_color = Color::linear_rgb(0.91, 0.87, 0.81);
+        m.perceptual_roughness = 0.82;
         m.metallic = 0.;
         m.reflectance = 0.5;
-    } else if name.contains("kerb") {
-        m.perceptual_roughness = 0.48;
+    } else if name.contains("kerb") || name.contains("curb") {
+        m.perceptual_roughness = 0.39;
         m.reflectance = 0.5;
     } else if name.contains("grass") {
+        m.base_color = Color::linear_rgb(0.61, 0.75, 0.55);
         m.perceptual_roughness = 0.95;
         m.reflectance = 0.3;
     }
     m
+}
+
+/// A feathered occlusion patch under the floor and each tyre. Build once
+/// per car and align to interpolated road contacts in sync_cars.
+#[derive(Component)]
+pub struct ContactShade(pub usize);
+
+fn footprint(spec: &racecraft_sim::CarSpec) -> Mesh {
+    let mut positions = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    let mut patch = |x: f32, z: f32, width: f32, length: f32, strength: f32| {
+        let profile = [
+            (-1., 0.),
+            (-0.65, 0.54),
+            (-0.32, 0.92),
+            (0., 1.),
+            (0.32, 0.92),
+            (0.65, 0.54),
+            (1., 0.),
+        ];
+        let stride = profile.len() as u32;
+        for (row, (dz, v)) in profile.into_iter().enumerate() {
+            for (col, (dx, u)) in profile.into_iter().enumerate() {
+                let i = positions.len() as u32;
+                positions.push([x + dx * width, 0., z + dz * length]);
+                colors.push([1., 1., 1., strength * u * v]);
+                if row > 0 && col > 0 {
+                    indices.extend_from_slice(&[
+                        i - stride - 1,
+                        i - 1,
+                        i,
+                        i,
+                        i - stride,
+                        i - stride - 1,
+                    ]);
+                }
+            }
+        }
+    };
+    patch(
+        0.,
+        -0.18,
+        spec.width as f32 * 0.59,
+        spec.length as f32 * 0.55,
+        0.86,
+    );
+    for wheel in &spec.wheels {
+        patch(
+            wheel.position.x as f32,
+            wheel.position.z as f32,
+            wheel.width as f32 * 0.88,
+            wheel.radius as f32 * 1.24,
+            0.92,
+        );
+    }
+    let normals = vec![[0., 1., 0.]; positions.len()];
+    Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(indices))
+}
+
+pub fn attach_shade(
+    mut commands: Commands,
+    session: Res<Session>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    cars: Query<(Entity, &crate::assets::CarVisual), Added<crate::assets::CarVisual>>,
+) {
+    if cars.is_empty() {
+        return;
+    }
+    let material = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        depth_bias: 2.,
+        ..default()
+    });
+    for (entity, car) in &cars {
+        let spec = &session.race.entrants[car.0].car.spec;
+        commands.entity(entity).with_child((
+            ContactShade(car.0),
+            Mesh3d(meshes.add(footprint(spec))),
+            MeshMaterial3d(material.clone()),
+            bevy::light::NotShadowCaster,
+            bevy::camera::visibility::VisibilityRange {
+                start_margin: 0.0..0.0,
+                end_margin: 50.0..85.0,
+                use_aabb: false,
+            },
+        ));
+    }
+}
+
+/// A single draw for box outlines, axle markers and faded launch streaks.
+/// Sample each corner separately so paint follows the slope at Spa.
+fn grid_paint(track: &racecraft_sim::Track) -> Mesh {
+    let mut positions = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    for slot in 0..22 {
+        let (origin, yaw) = track.grid_slot(slot);
+        let forward = glam::DVec3::new(yaw.sin(), 0., yaw.cos());
+        let left = glam::DVec3::Y.cross(forward);
+        let mut strip =
+            |x: f64, width: f64, start: f64, end: f64, rgb: [f32; 3], fade: [f32; 2]| {
+                let base = positions.len() as u32;
+                for (side, along, alpha) in [
+                    (-0.5, start, fade[0]),
+                    (-0.5, end, fade[1]),
+                    (0.5, end, fade[1]),
+                    (0.5, start, fade[0]),
+                ] {
+                    let mut p = origin + forward * along + left * (x + side * width);
+                    if let Some(hit) = track.collision.ground(p + glam::DVec3::Y) {
+                        p.y = hit.height + 0.009;
+                    }
+                    positions.push(p.as_vec3().to_array());
+                    colors.push([rgb[0], rgb[1], rgb[2], alpha]);
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            };
+        let white = [0.78, 0.77, 0.72];
+        strip(0., 2.54, 2.79, 2.91, white, [0.9; 2]);
+        for sign in [-1., 1.] {
+            strip(sign * 1.21, 0.12, -1.85, 2.79, white, [0.87; 2]);
+            strip(sign * 1.47, 0.4, 1.63, 1.74, [0.92, 0.59, 0.015], [0.95; 2]);
+            for band in -2_i32..=2 {
+                let alpha = if band.abs() == 2 { 0.06 } else { 0.15 };
+                strip(
+                    sign * 0.75 + f64::from(band) * 0.07,
+                    0.07,
+                    -1.8,
+                    2.72,
+                    [0.012; 3],
+                    [alpha, 0.],
+                );
+            }
+        }
+    }
+    let normals = vec![[0., 1., 0.]; positions.len()];
+    Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(indices))
 }
 
 pub fn rubber_line(
@@ -257,14 +546,40 @@ pub fn rubber_line(
     }
     *installed = Some(key);
     let track = &session.race.track;
+    if frontend.draft.track == "spa" {
+        commands.spawn((
+            crate::assets::RaceVisualRoot,
+            Mesh3d(meshes.add(grid_paint(track))),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.68,
+                reflectance: 0.34,
+                ..default()
+            })),
+            Transform::IDENTITY,
+            bevy::light::NotShadowCaster,
+        ));
+    }
     let mut positions = Vec::new();
     let mut colors = Vec::new();
     let mut indices = Vec::new();
     let mut normals = Vec::new();
     for (i, station) in track.stations.iter().enumerate() {
         let curvature = track.racing_line.curvature[i].abs();
-        let opacity = (curvature as f32 * 12.).clamp(0.015, 0.11);
-        for (offset, alpha) in [(-1.5, 0.), (-0.85, opacity), (0.85, opacity), (1.5, 0.)] {
+        let opacity = 0.085 + (curvature as f32 * 5.).min(0.12);
+        // Repeated passes leave two soft bands where the tyres run.
+        let profile = [
+            (-1.85, 0.),
+            (-1.12, 0.67),
+            (-0.79, 1.),
+            (-0.36, 0.55),
+            (0.36, 0.55),
+            (0.79, 1.),
+            (1.12, 0.67),
+            (1.85, 0.),
+        ];
+        for (offset, weight) in profile {
+            let alpha = weight * opacity;
             let mut point = station.point_at(track.racing_line.offsets[i] + offset);
             if let Some(hit) = track.collision.ground(point + glam::DVec3::Y) {
                 point.y = hit.height + 0.012;
@@ -274,15 +589,16 @@ pub fn rubber_line(
             colors.push([1., 1., 1., alpha]);
         }
         if i > 0 {
-            let start = (i * 4) as u32;
-            for j in 0..3 {
+            let width = profile.len() as u32;
+            let start = i as u32 * width;
+            for j in 0..width - 1 {
                 indices.extend_from_slice(&[
-                    start + j - 4,
+                    start + j - width,
                     start + j,
                     start + j + 1,
-                    start + j - 4,
+                    start + j - width,
                     start + j + 1,
-                    start + j - 3,
+                    start + j - width + 1,
                 ]);
             }
         }
@@ -302,7 +618,8 @@ pub fn rubber_line(
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.035, 0.032, 0.03),
             alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.48,
+            perceptual_roughness: 0.67,
+            depth_bias: 1.,
             cull_mode: None,
             ..default()
         })),
@@ -314,4 +631,78 @@ pub fn rubber_line(
         },
         bevy::light::NotShadowCaster,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spa_start_gets_aggregate_without_painting_grass_or_walls() {
+        for name in [
+            "ground:spa-asph-start",
+            "ground:spa-road-pit",
+            "ground:spa-asphalt-l",
+        ] {
+            assert!(asphalt(name));
+        }
+        for name in [
+            "ground:spa-asph-grass",
+            "ground:spa-curb-r",
+            "tarmac-wall-2-g2",
+        ] {
+            assert!(!asphalt(name));
+        }
+    }
+}
+
+#[cfg(test)]
+mod spa_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_canopy_has_gaps_between_needles() {
+        let detail = Detail {
+            normal: default(),
+            roughness: default(),
+        };
+        for enabled in [false, true] {
+            for name in ["canopy", "woodland", "undergrowth", "verge"] {
+                let crown = matches!(name, "canopy" | "woodland");
+                let material = calibrate(name, &StandardMaterial::default(), &detail, enabled);
+                assert_eq!(matches!(material.alpha_mode, AlphaMode::Mask(_)), crown);
+                assert_eq!(material.cull_mode.is_some(), crown);
+                assert_eq!(
+                    material.diffuse_transmission > 0.,
+                    enabled && name != "woodland"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_viewer_facing_board_surface_renders_at_every_quality() {
+        let detail = Detail {
+            normal: default(),
+            roughness: default(),
+        };
+        let source = StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        };
+        for enabled in [false, true] {
+            for name in ["turn50l", "turn100r", "turn150l", "back-sign"] {
+                let board = calibrate(name, &source, &detail, enabled);
+                assert_eq!(
+                    board.cull_mode,
+                    Some(bevy::render::render_resource::Face::Back)
+                );
+                assert!(!board.double_sided);
+            }
+            assert!(calibrate("tree01_n", &source, &detail, enabled)
+                .cull_mode
+                .is_none());
+        }
+    }
 }

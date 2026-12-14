@@ -63,6 +63,7 @@ impl Online {
                 laps: options.laps,
                 ai_cars: options.ai_cars,
                 ai_power: options.ai_power,
+                ai_style: options.ai_style,
                 setup: options.setup,
                 assists: options.player_assists(),
                 corner_braking: options.corner_braking,
@@ -224,20 +225,15 @@ impl Online {
     }
     pub fn host_tab(&mut self, ui: &mut egui::Ui, frontend: &mut Frontend) {
         self.settings.ai_power = frontend.draft.ai_power;
+        self.settings.ai_style = frontend.draft.ai_style;
         self.driver_section(ui, frontend);
         ui.separator();
         section(ui, "Room");
         crate::menu::circuit_choice(ui, &frontend.catalog, &mut frontend.draft);
         self.settings.track = frontend.draft.track.clone();
+        self.settings.car.clone_from(&frontend.draft.car);
         field(ui, "Car", |ui| {
-            egui::ComboBox::from_id_salt("online-car")
-                .width(ui.available_width())
-                .selected_text(car_name(&self.settings.car))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.car, "rb6".into(), "RB6");
-                    ui.selectable_value(&mut self.settings.car, "gen22".into(), "GEN22");
-                    ui.selectable_value(&mut self.settings.car, "gen26".into(), "GEN26");
-                });
+            ui.label("GEN26");
         });
         field(ui, "UDP port", |ui| {
             ui.add(egui::DragValue::new(&mut self.port).range(1024..=65535));
@@ -246,6 +242,7 @@ impl Online {
         section(ui, "Race rules");
         rules(ui, &mut self.settings, MAX_PLAYERS - 1);
         frontend.draft.ai_power = self.settings.ai_power;
+        frontend.draft.ai_style = self.settings.ai_style;
     }
     /// The room tab: connecting, lobby, loading, live standings or results.
     pub fn room_tab(&mut self, ui: &mut egui::Ui, frontend: &mut Frontend, session: &Session) {
@@ -449,6 +446,7 @@ impl Online {
                             ..RaceSettings::default()
                         };
                         frontend.draft.ai_power = settings.ai_power;
+                        frontend.draft.ai_style = settings.ai_style;
                         intent.send = Some(ClientMessage::Settings(settings.clone()));
                     }
                     // The controls edit a draft; the room changes only on Apply.
@@ -465,6 +463,7 @@ impl Online {
                                 .clicked()
                             {
                                 frontend.draft.ai_power = settings.ai_power;
+                                frontend.draft.ai_style = settings.ai_style;
                                 intent.send = Some(ClientMessage::Settings(settings.clone()));
                             }
                             if ui.button("Discard").clicked() {
@@ -775,9 +774,7 @@ fn yes(on: bool) -> String {
 
 fn car_name(car: &str) -> &'static str {
     match car {
-        "gen22" => "GEN22",
         "gen26" => "GEN26",
-        "rb6" => "RB6",
         _ => "Car",
     }
 }
@@ -811,6 +808,7 @@ fn rules(ui: &mut egui::Ui, settings: &mut RaceSettings, max_ai: usize) {
         ui.add(egui::Slider::new(&mut settings.ai_cars, 0..=max_ai));
     });
     crate::menu::ai_power_slider(ui, &mut settings.ai_power);
+    crate::menu::ai_style_choice(ui, &mut settings.ai_style);
     field(ui, "Lock aids", |ui| {
         ui.checkbox(&mut settings.lock_aids, "Everyone uses the host's aids");
     });
