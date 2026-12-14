@@ -79,7 +79,7 @@ The Bevy 0.20 client runs a deterministic 360 Hz simulation.
 Install Rust 1.97.1 or newer and your platform's Bevy build dependencies. On Linux this includes a Vulkan driver, development libraries for Wayland/X11, ALSA and udev, and a linker.
 
 ```sh
-cargo run -p f1-the-game -- --assets /path/to/assets --auto-gears
+cargo run --release -p f1-the-game -- --assets /path/to/assets --auto-gears
 ```
 
 The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP with the following paths, pinned by the repository variables `SPA_GEN26_ARCHIVE_URL` and `SPA_GEN26_ARCHIVE_SHA256`.
@@ -108,18 +108,17 @@ Open **Battery & ERS** to set automatic overtake and the offline **Overtake anyw
 
 With **Overtake anywhere**, each lap grants one allowance, including lap one. When the allowance runs out, the mode returns to Normal. F or B can still activate Boost. Selecting Harvest during an overtake discards any unused allowance.
 
-Sun shadows cover 120 m on Low, 240 m on Medium, 320 m on High and 480 m on Ultra. The custom range extends to 600 m. Medium and above use four overlapping cascades.
+Sun shadows cover 120 m on Low, 240 m on Medium, 320 m on High and 480 m on Ultra. Use `--shadow-distance 600` for maximum range on any preset. Medium and above use four overlapping cascades.
 
 High keeps temporal anti-aliasing, four sun-shadow cascades,
-contact shadows, bloom, speed-scaled motion blur, runtime asphalt grain/roughness,
+contact shadows, medium ambient occlusion, speed-scaled motion blur, runtime asphalt grain/roughness,
 faint rubber on the racing line, and wheel smoke, grass/gravel dust, skid marks and
-compression sparks. Medium drops bloom and motion blur and uses smaller effect
-budgets. Low disables the new material and surface effects. Ultra adds SSAO, 4096
+compression sparks. Bloom is opt-in. Medium reduces motion blur and uses smaller effect
+budgets. Low disables the new material and surface effects. Ultra uses high SSAO, 4096
 shadow maps and four shadow cascades. Full-resolution textures are a separate
 Texture detail choice: they add about 800 MB of video memory and exhaust a 4 GB
 card that a desktop is also using. Motion blur scales with speed and
-remains individually adjustable on every preset. At 1920x1080 on an RTX 3050 laptop
-the moving benchmark measures about 112 fps on High and 200 fps on Low.
+remains individually adjustable on every preset.
 
 Graphics → Asphalt detail, Daylight balance, Camera motion and Surface effects can
 be toggled separately. Camera → Chase dynamics controls speed pullback, FOV expansion,
@@ -141,6 +140,16 @@ Both HUD layouts and wheel dashboards average telemetry on physics ticks. Speed 
 Aids and per-car camera positions persist in `$XDG_CONFIG_HOME/f1-racecraft/preferences.json` (or `~/.config/f1-racecraft/preferences.json`). `F1_SETTINGS` overrides the file. Explicit CLI aid settings override saved aids; `--quick-race` and capture runs use their CLI configuration without reading or writing preferences. Start new race replaces the current session; Resume race keeps it.
 
 ## Performance
+
+For uncapped play at 1080p with High effects and the maximum shadow range, run
+
+```sh
+cargo run --release -p f1-the-game -- --quick-race --size 1920x1080 --graphics high --shadow-distance 600 --no-vsync
+```
+
+To measure the same settings, replace `--quick-race` with `--benchmark target/high-600`
+and choose a fresh output directory for each run. The report includes the effective
+video settings. Smoke and sparks depend on driving conditions.
 
 On Linux with the NVIDIA driver under Wayland, the game presents through XWayland: NVIDIA's native Wayland presentation waits for each frame to finish before returning, which serialized CPU and GPU work (set `F1_WAYLAND=1` to keep native Wayland). Sky lighting is cached between weather and reflection region changes. The historical 115-to-236 fps comparison predates the current GEN22 graphics settings; it is not a current performance guarantee. Vertical sync is on by default; turn it off in Graphics or with `--no-vsync`.
 

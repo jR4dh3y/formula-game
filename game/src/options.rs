@@ -50,6 +50,7 @@ pub struct Options {
     pub camera_explicit: bool,
     pub graphics: crate::graphics::Quality,
     pub graphics_explicit: bool,
+    pub shadow_distance: Option<f32>,
     pub vsync: bool,
 }
 
@@ -82,6 +83,7 @@ impl Options {
   --camera cockpit|tv|chase   starting view (default: chase)
   --assists 0-1       driving aid strength (default: 1.0, automatic gears)
   --graphics low|medium|high|ultra   graphics preset (default: high)
+  --shadow-distance M override the preset shadow range (30–600 metres)
   --no-vsync          render as fast as the GPU allows
   --size WxH          window size (default: 1600x900)
   --frames N --capture FILE   render N frames, save the last one, exit
@@ -133,6 +135,7 @@ impl Options {
             camera_explicit: false,
             graphics: crate::graphics::Quality::High,
             graphics_explicit: false,
+            shadow_distance: None,
             vsync: true,
         };
         while let Some(flag) = args.next() {
@@ -240,6 +243,13 @@ impl Options {
                         "chase" => Mode::Chase,
                         _ => return Err("camera must be cockpit, tv or chase".into()),
                     }
+                }
+                "--shadow-distance" => {
+                    let distance = number(value()?)?;
+                    if !(30.0..=600.0).contains(&distance) {
+                        return Err("shadow distance must be 30–600 metres".into());
+                    }
+                    options.shadow_distance = Some(distance as f32);
                 }
                 "--graphics" => {
                     use crate::graphics::Quality;
