@@ -22,6 +22,7 @@ mod race_loop;
 mod road;
 mod scenery;
 mod script;
+mod shaders;
 mod sky;
 mod teams;
 #[cfg(test)]
@@ -240,8 +241,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
     if let Some(script) = script::Script::from_env().filter(|_| capture_run) {
         app.insert_resource(script);
     }
-    app.add_plugins(plugins)
-        .add_audio_source::<audio::Soundscape>()
+    app.add_plugins(plugins);
+    shaders::install(&mut app);
+    app.add_audio_source::<audio::Soundscape>()
         .add_plugins(EguiPlugin::default())
         // The wheel LCD has its own egui context; the game camera is marked
         // primary explicitly so the two never trade places.

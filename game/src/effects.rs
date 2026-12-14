@@ -317,6 +317,10 @@ impl Particle {
         self.kind == Kind::Spark
     }
 
+    pub fn is_smoke(&self) -> bool {
+        self.kind == Kind::Smoke
+    }
+
     #[cfg(test)]
     pub fn label(&self) -> &'static str {
         match self.kind {

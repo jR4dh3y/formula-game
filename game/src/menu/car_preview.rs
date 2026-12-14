@@ -18,6 +18,9 @@ const SIZE: (u32, u32) = (1200, 620);
 #[derive(Component)]
 pub(crate) struct PreviewCamera;
 
+#[derive(Component)]
+pub(crate) struct PreviewLight;
+
 #[derive(Resource)]
 pub(crate) struct CarPreview {
     texture: egui::TextureId,
@@ -143,6 +146,7 @@ pub(crate) fn setup(
         (Vec3::new(-5., 3., -4.), 2_000_000.),
     ] {
         commands.spawn((
+            PreviewLight,
             PointLight {
                 intensity,
                 range: 30.,
@@ -151,6 +155,7 @@ pub(crate) fn setup(
                 ..default()
             },
             Transform::from_translation(position),
+            Visibility::Hidden,
             RenderLayers::layer(LAYER),
         ));
     }
@@ -166,6 +171,7 @@ pub(crate) fn setup(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update(
     mut commands: Commands,
     frontend: Res<Frontend>,
@@ -174,10 +180,19 @@ pub(crate) fn update(
     time: Res<Time>,
     mut preview: ResMut<CarPreview>,
     mut cameras: Query<&mut Camera, With<PreviewCamera>>,
+    mut lights: Query<&mut Visibility, With<PreviewLight>>,
 ) {
     let visible = matches!(session.screen, Screen::Main | Screen::Paused)
         && frontend.tab == Tab::Car
         && frontend.benchmark.child.is_none();
+    let light_vis = if visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for mut light in &mut lights {
+        light.set_if_neq(light_vis);
+    }
     for mut camera in &mut cameras {
         camera.is_active = visible
             && (!preview.ready
