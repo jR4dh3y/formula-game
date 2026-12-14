@@ -1,0 +1,109 @@
+{
+  "wheels": {
+    "fl": {
+      "centre": [
+        0.775,
+        0.3542,
+        1.7
+      ],
+      "width": 0.35,
+      "radius": 0.3542
+    },
+    "fr": {
+      "centre": [
+        -0.775,
+        0.3542,
+        1.7
+      ],
+      "width": 0.35,
+      "radius": 0.3542
+    },
+    "rl": {
+      "centre": [
+        0.743,
+        0.3542,
+        -1.7
+      ],
+      "width": 0.414,
+      "radius": 0.3542
+    },
+    "rr": {
+      "centre": [
+        -0.743,
+        0.3542,
+        -1.7
+      ],
+      "width": 0.414,
+      "radius": 0.3542
+    }
+  },
+  "drs": {
+    "pivot": [
+      0.0,
+      0.8774920701980591,
+      -1.857560396194458
+    ],
+    "axis": [
+      1,
+      0,
+      0
+    ],
+    "open_angle": -0.25
+  },
+  "extents": {
+    "min": [
+      -0.95,
+      0,
+      -2.35
+    ],
+    "max": [
+      0.95,
+      1.1852,
+      2.62
+    ]
+  },
+  "faces": {
+    "body": 185791,
+    "drs_flap": 4488,
+    "wheel_fl": 10112,
+    "wheel_fr": 10112,
+    "wheel_rl": 10666,
+    "wheel_rr": 10666,
+    "front_flap": 2085,
+    "steering_wheel": 25221,
+    "upright_fl": 4783,
+    "upright_fr": 4816,
+    "upright_rl": 6096,
+    "upright_rr": 6095,
+    "driver": 29999,
+    "helmet": 44998
+  },
+  "lod1_faces": {
+    "body": 92507,
+    "drs_flap": 4488,
+    "wheel_fl": 10112,
+    "wheel_fr": 10112,
+    "wheel_rl": 10666,
+    "wheel_rr": 10666,
+    "front_flap": 955,
+    "steering_wheel": 13085,
+    "upright_fl": 4783,
+    "upright_fr": 4816,
+    "upright_rl": 6096,
+    "upright_rr": 6095,
+    "driver": 4687,
+    "helmet": 7031
+  },
+  "rigid_grips": true,
+  "driver_poses": [
+    -2.16,
+    -1.08,
+    1.08,
+    2.16
+  ],
+  "cockpit_eye": [
+    0.0,
+    0.78,
+    0.32
+  ]
+}
