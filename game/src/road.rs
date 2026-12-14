@@ -219,7 +219,15 @@ pub fn prepare(
             && !tree
             && !matches!(
                 name.as_str(),
-                "canopy" | "woodland" | "undergrowth" | "verge" | "foothills" | "race_flag"
+                "canopy"
+                    | "trunk"
+                    | "woodland"
+                    | "undergrowth"
+                    | "verge"
+                    | "foothills"
+                    | "terrace"
+                    | "pit_structure"
+                    | "race_flag"
             )
             && crate::trackside::crowd_range(&name).is_none()
             && !braking_board(&name)
@@ -291,9 +299,16 @@ fn calibrate(
     if crate::trackside::crowd_range(name).is_some() {
         // Matte fabric and skin. Hard white glints on the coarse heads
         // otherwise flash as the specular vector traverses each facet.
+        m.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        m.double_sided = false;
         m.perceptual_roughness = 0.97;
         m.reflectance = 0.12;
         m.metallic = 0.;
+        return m;
+    }
+    if matches!(name, "trunk" | "terrace" | "pit_structure") {
+        m.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        m.double_sided = false;
         return m;
     }
     if name == "race_flag" {
@@ -304,6 +319,8 @@ fn calibrate(
     }
     if name == "foothills" {
         // The distant forest, hills and the circuit share a single haze curve.
+        m.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        m.double_sided = false;
         m.fog_enabled = true;
         m.reflectance = 0.1;
         return m;
@@ -618,9 +635,9 @@ pub fn rubber_line(
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.035, 0.032, 0.03),
             alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.67,
+            unlit: true,
             depth_bias: 1.,
-            cull_mode: None,
+            cull_mode: Some(bevy::render::render_resource::Face::Back),
             ..default()
         })),
         Transform::IDENTITY,
@@ -630,6 +647,7 @@ pub fn rubber_line(
             Visibility::Hidden
         },
         bevy::light::NotShadowCaster,
+        bevy::light::NotShadowReceiver,
     ));
 }
 

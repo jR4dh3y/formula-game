@@ -132,6 +132,10 @@ fn advance(
         &bevy::gltf::GltfMaterialName,
         Option<&bevy::light::NotShadowCaster>,
     )>,
+    shadow_proxies: Query<
+        &bevy::camera::visibility::RenderLayers,
+        (With<Mesh3d>, Without<bevy::light::NotShadowCaster>),
+    >,
 ) {
     if !session.ready {
         return;
@@ -151,7 +155,6 @@ fn advance(
                     foliage[0] += 1;
                 }
                 "undergrowth" | "canopy" | "trunk" => {
-                    assert!(no_shadow.is_none());
                     let index = match name.0.as_str() {
                         "undergrowth" => 1,
                         "canopy" => 2,
@@ -165,11 +168,21 @@ fn advance(
                 _ => {}
             }
         }
+        let tree_shadow_chunks = shadow_proxies
+            .iter()
+            .filter(|layers| {
+                **layers
+                    == bevy::camera::visibility::RenderLayers::layer(
+                        crate::assets::TRACK_SHADOW_LAYER,
+                    )
+            })
+            .count();
         info!(
-            "SPA_LANDSCAPE cascades={:?} batches={foliage:?}",
+            "SPA_LANDSCAPE cascades={:?} batches={foliage:?} tree_shadow_chunks={tree_shadow_chunks}",
             cascades.bounds
         );
         assert!(foliage.into_iter().all(|count| count > 0));
+        assert!(tree_shadow_chunks > 0);
     }
     assert!(probe.frame < 3000, "map probe stalled");
     session.paused = true;

@@ -20,6 +20,7 @@ mod pose;
 mod preferences;
 mod race_loop;
 mod road;
+mod scenery;
 mod script;
 mod sky;
 mod teams;
@@ -249,6 +250,8 @@ fn build_app(mut options: Options) -> Result<App, String> {
             ..default()
         })
         .add_plugins(effects::EffectsPlugin)
+        .add_plugins(trackside::TracksidePlugin)
+        .add_plugins(scenery::SceneryPlugin)
         .add_plugins(mirrors::MirrorPlugin)
         .add_systems(Startup, road::setup)
         .add_plugins(graphics::StaticSkyLighting)

@@ -478,7 +478,7 @@ pub fn apply(
             CascadeShadowConfigBuilder {
                 num_cascades: video.shadow_cascades,
                 first_cascade_far_bound: (video.shadow_distance * 0.16).min(18.0),
-                overlap_proportion: 0.18,
+                overlap_proportion: 0.08,
                 maximum_distance: video.shadow_distance,
                 ..default()
             }

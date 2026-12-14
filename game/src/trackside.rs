@@ -1,6 +1,14 @@
-//! Race-day scenery. Animate each shared mesh once, independent of the number of seats.
+//! Race-day scenery. Fans and waving flags animate in a GPU vertex shader via
+//! a shared material uniform + per-instance `MeshTag` phase, avoiding per-frame
+//! CPU mesh mutations, bounds recalculations, and vertex slab reallocations.
 use crate::Session;
-use bevy::{mesh::VertexAttributeValues, prelude::*};
+use bevy::{
+    mesh::MeshTag,
+    pbr::{ExtendedMaterial, MaterialExtension},
+    prelude::*,
+    render::render_resource::{AsBindGroup, Face},
+    shader::ShaderRef,
+};
 use racecraft_sim::race::Phase;
 use std::collections::HashMap;
 
@@ -9,6 +17,37 @@ pub struct Stand;
 
 #[derive(Component)]
 pub struct StartPair(pub u8);
+
+/// GPU vertex-animation parameters for race-day fans and waving flags.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct TracksideMotion {
+    /// `(elapsed, prev_elapsed, shoulder, 0.0)`: `shoulder >= 0.0` animates
+    /// cheering crowd fans; `shoulder < 0.0` animates waving flags.
+    #[uniform(100)]
+    pub params: Vec4,
+}
+
+impl MaterialExtension for TracksideMotion {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://f1_the_game/trackside.wesl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://f1_the_game/trackside_prepass.wesl".into()
+    }
+}
+
+pub type TracksideMaterial = ExtendedMaterial<StandardMaterial, TracksideMotion>;
+
+pub struct TracksidePlugin;
+
+impl Plugin for TracksidePlugin {
+    fn build(&self, app: &mut App) {
+        bevy::asset::embedded_asset!(app, "trackside.wesl");
+        bevy::asset::embedded_asset!(app, "trackside_prepass.wesl");
+        app.add_plugins(MaterialPlugin::<TracksideMaterial>::default());
+    }
+}
 
 /// Each near row and its coarse counterpart share the exact same origin.
 /// Screen-door fades on the subpixel limbs expose different background
@@ -24,58 +63,62 @@ pub(crate) fn crowd_range(material: &str) -> Option<bevy::camera::visibility::Vi
     }
 }
 
-struct Motion {
-    handle: Handle<Mesh>,
-    rest: Vec<[f32; 3]>,
-    phase: f32,
-    shoulder: Option<f32>,
-}
-
 #[derive(Component, Default)]
 pub struct Scenery {
-    groups: HashMap<AssetId<Mesh>, Motion>,
+    phases: HashMap<AssetId<Mesh>, f32>,
+    materials: HashMap<(u8, AssetId<StandardMaterial>), Handle<TracksideMaterial>>,
     elapsed: f32,
 }
 
 impl Scenery {
-    // Keep the original glTF unmodified so restarting a session cannot bake
-    // the last frame of a waving flag into its next rest pose.
     pub fn attach(
         &mut self,
         material: &str,
-        source: &Mesh3d,
-        meshes: &mut Assets<Mesh>,
-    ) -> Option<Mesh3d> {
-        let shoulder = match material {
-            "fans_seat" => Some(0.97),
-            "fans_bank" => Some(1.36),
-            "race_flag" => None,
+        source_mesh: &Mesh3d,
+        source_material: &MeshMaterial3d<StandardMaterial>,
+        standard_materials: &Assets<StandardMaterial>,
+        trackside_materials: &mut Assets<TracksideMaterial>,
+    ) -> Option<(MeshMaterial3d<TracksideMaterial>, MeshTag)> {
+        let (kind, shoulder) = match material {
+            "fans_seat" => (0u8, 0.97_f32),
+            "fans_bank" => (1u8, 1.36_f32),
+            "race_flag" => (2u8, -1.0_f32),
             _ => return None,
         };
-        let id = source.0.id();
-        let phase = self.groups.len() as f32 * 2.37;
-        if let Some(group) = self.groups.get(&id) {
-            return Some(Mesh3d(group.handle.clone()));
-        }
-        let mesh = meshes.get(id)?.clone();
-        let rest = mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)?
-            .as_float3()?
-            .to_vec();
-        let handle = meshes.add(mesh);
-        self.groups.insert(
-            id,
-            Motion {
-                handle: handle.clone(),
-                rest,
-                phase,
-                shoulder,
-            },
-        );
-        Some(Mesh3d(handle))
+        let next_phase = self.phases.len() as f32 * 2.37;
+        let phase = *self.phases.entry(source_mesh.0.id()).or_insert(next_phase);
+        let mat_id = source_material.0.id();
+        let handle = if let Some(existing) = self.materials.get(&(kind, mat_id)) {
+            existing.clone()
+        } else {
+            let mut base = standard_materials.get(mat_id)?.clone();
+            if kind == 2 {
+                // Match road::calibrate for `race_flag`.
+                base.double_sided = true;
+                base.cull_mode = None;
+                base.perceptual_roughness = 0.91;
+            } else {
+                // Match road::calibrate for matte crowd fabric and skin.
+                base.cull_mode = Some(Face::Back);
+                base.double_sided = false;
+                base.perceptual_roughness = 0.97;
+                base.reflectance = 0.12;
+                base.metallic = 0.;
+            }
+            let created = trackside_materials.add(ExtendedMaterial {
+                base,
+                extension: TracksideMotion {
+                    params: Vec4::new(0., 0., shoulder, 0.),
+                },
+            });
+            self.materials.insert((kind, mat_id), created.clone());
+            created
+        };
+        Some((MeshMaterial3d(handle), MeshTag::new(phase.to_bits())))
     }
 }
 
+#[cfg(test)]
 fn wave([x, y, z]: [f32; 3], phase: f32) -> [f32; 3] {
     // Two travelling waves. Displacement and sag vanish at the mast.
     let u = x / 2.52;
@@ -88,53 +131,11 @@ fn wave([x, y, z]: [f32; 3], phase: f32) -> [f32; 3] {
     ]
 }
 
-fn animate_group(mesh: &mut Mesh, group: &Motion, time: f32) {
-    let Some(VertexAttributeValues::Float32x3(points)) =
-        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return;
-    };
-    if let Some(shoulder) = group.shoulder {
-        // Ten fans per section. Keep feet fixed and give each seat a
-        // different cadence, with larger arcs at the raised hands.
-        let beats: [f32; 10] = std::array::from_fn(|i| {
-            let offset = group.phase + i as f32 * 2.45;
-            (offset + time * (3.6 + offset.sin())).sin()
-                * (0.55 + 0.45 * (offset + time * 0.89).sin())
-        });
-        for (point, &[x, y, z]) in points.iter_mut().zip(&group.rest) {
-            let beat = beats[(x / 0.63 + 5.).clamp(0., 9.) as usize];
-            let upper = (y - shoulder + 0.42).max(0.);
-            *point = [
-                x + upper * beat * 0.070,
-                y + upper * beat.abs() * 0.065,
-                z + (y - shoulder).max(0.) * 0.22 * beat,
-            ];
-        }
-    } else {
-        let phase = time * 5.3 + group.phase;
-        for (point, rest) in points.iter_mut().zip(&group.rest) {
-            *point = wave(*rest, phase);
-        }
-        if let Some(VertexAttributeValues::Float32x3(normals)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-        {
-            for (normal, &[x, y, z]) in normals.iter_mut().zip(&group.rest) {
-                let tangent = Vec3::from(wave([x + 0.01, y, z], phase))
-                    - Vec3::from(wave([x - 0.01, y, z], phase));
-                let vertical = Vec3::from(wave([x, y + 0.01, z], phase))
-                    - Vec3::from(wave([x, y - 0.01, z], phase));
-                *normal = tangent.cross(vertical).normalize_or_zero().to_array();
-            }
-        }
-    }
-}
-
 pub fn update(
     session: Res<Session>,
     time: Res<Time>,
     mut scenes: Query<&mut Scenery>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut trackside_materials: ResMut<Assets<TracksideMaterial>>,
     lights: Query<(&StartPair, &MeshMaterial3d<StandardMaterial>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -170,13 +171,15 @@ pub fn update(
     if session.paused {
         return;
     }
+    let dt = time.delta_secs();
     for mut scene in &mut scenes {
-        scene.elapsed += time.delta_secs();
-        // Derive poses from absolute time. Skipping every other render
-        // frame caused a visible beat against non-integral refresh rates.
-        for group in scene.groups.values() {
-            if let Some(mut mesh) = meshes.get_mut(&group.handle) {
-                animate_group(&mut mesh, group, scene.elapsed);
+        let prev = scene.elapsed;
+        scene.elapsed += dt;
+        let elapsed = scene.elapsed;
+        for handle in scene.materials.values() {
+            if let Some(mut mat) = trackside_materials.get_mut(handle) {
+                mat.extension.params.x = elapsed;
+                mat.extension.params.y = prev;
             }
         }
     }

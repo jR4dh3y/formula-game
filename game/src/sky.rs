@@ -209,6 +209,7 @@ pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
         bevy::camera::visibility::RenderLayers::from_layers(&[
             0,
             crate::assets::PLAYER_SHADOW_LAYER,
+            crate::assets::TRACK_SHADOW_LAYER,
         ]),
     ));
     commands.spawn((
