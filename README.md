@@ -128,7 +128,11 @@ Sparks use high-speed kerb load or suspension/ground lag as a compression proxy;
 the sim does not expose physical plank clearance. Effects use race time and bounded
 budgets, including nearby AI. Source assets are not rewritten.
 
-The Graphics settings page offers Low, Medium, High (default) and Ultra presets, applied immediately and saved with your preferences; `--graphics low|medium|high|ultra` sets one from the command line. Drag the divider over the Spa example to compare Medium and High. During a paused offline race, choose **Compare on track** to check any preset against the current view. Use **Keep** to apply it or **Cancel** to restore your settings. Leaving the window during a race opens the pause menu, and rendering is throttled while the window is unfocused.
+**Graphics** groups settings under Image, Shadows and Track. **Image effects** contains Lens and Colour. Choose a row, then switch values below the camera view or in the dropdown. The first change freezes the old frame on the left. Drag the divider to compare, or select 2× or 4× and drag the image away from the divider to pan. Undo restores the row's original settings. Selecting a different row starts a fresh comparison.
+
+**Compare on track** expands the same view in offline play. Choose another setting directly in the bottom bar. Keep saves the changes, and Cancel or Esc restores the settings from the moment you opened the expanded view. The preview uses the current scene. For example, pause in the cockpit to inspect the mirrors. Motion and particle effects depend on what is happening on track. Texture resolution changes may need a new race to finish applying. The command-line preset flag is `--graphics low|medium|high|ultra` (High by default).
+
+Leaving the window during a race opens the pause menu, and rendering is throttled while the window is unfocused.
 
 Both HUD layouts and wheel dashboards average telemetry on physics ticks. Speed and RPM use a 100 ms window, gaps and tyre/aero readouts use 250 ms, and the best-lap delta uses 200 ms. Numbers refresh at 20 Hz; gears, pedals and warning lights stay immediate. Running clocks show tenths, while completed lap and sector times retain milliseconds. The timing strip keeps all three sector splits, marking old splits LAST until replaced. Position-change notices require 300 ms of continuous change with at least one metre clearance.
 

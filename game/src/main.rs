@@ -252,6 +252,7 @@ fn build_app(mut options: Options) -> Result<App, String> {
         .add_plugins(mirrors::MirrorPlugin)
         .add_systems(Startup, road::setup)
         .add_plugins(graphics::StaticSkyLighting)
+        .add_plugins(menu::TrackPreview)
         .add_plugins(wheel_dash::WheelDashPlugin)
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
         .add_systems(Startup, |mut session: ResMut<Session>| {

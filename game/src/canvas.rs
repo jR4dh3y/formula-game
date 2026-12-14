@@ -111,6 +111,110 @@ impl Hud {
         }
         self.painter.add(egui::Shape::mesh(mesh));
     }
+    /// Concentric facets of turned metal. Opposed facets catch the same
+    /// overhead light on opposite sides of the rim.
+    pub fn rim(&self, center: (f32, f32), r: f32, width: f32) {
+        let mut mesh = egui::Mesh::default();
+        let n = if r > 20. { 128 } else { 24 };
+        for i in 0..=n {
+            let angle = i as f32 / n as f32 * std::f32::consts::TAU;
+            let (y, x) = angle.sin_cos();
+            let light = -0.58 * x - 0.815 * y;
+            let glint = (0.84 * x - 0.543 * y).abs().powi(42);
+            let shine = light.abs().powi(18);
+            let front = light.max(0.);
+            let back = (-light).max(0.);
+            let stops = [
+                (0., 12.),
+                (0.13, 42. + 155. * front + 66. * shine),
+                (0.33, 24. + 84. * front + 125. * glint),
+                (0.55, 19. + 28. * back + 53. * glint),
+                (0.76, 34. + 130. * back + 85. * shine),
+                (0.92, 15. + 29. * back),
+                (1., 5.),
+            ];
+            let stride = stops.len() as u32;
+            for (j, (depth, luma)) in stops.into_iter().enumerate() {
+                let radius = r - depth * width;
+                mesh.colored_vertex(
+                    Pos2::new(center.0 + x * radius, center.1 + y * radius),
+                    Color32::from_rgb((luma * 0.96) as u8, luma as u8, (luma * 1.045) as u8),
+                );
+                if i > 0 && j > 0 {
+                    let k = i * stride + j as u32;
+                    mesh.add_triangle(k - stride - 1, k - stride, k);
+                    mesh.add_triangle(k - stride - 1, k, k - 1);
+                }
+            }
+        }
+        self.painter.add(egui::Shape::mesh(mesh));
+    }
+
+    /// An oblique reflection in curved glass. The soft edge falls away above
+    /// the needle pivot, leaving the centre of the dial clear.
+    pub fn glass(&self, c: (f32, f32), r: f32) {
+        let mut mesh = egui::Mesh::default();
+        for i in 0..=48 {
+            let x = i as f32 / 24. - 1.;
+            let edge = (1. - x * x).max(0.).sqrt();
+            let bottom = -edge * (0.22 + 0.02 * x);
+            let power = (1. - 0.52 * x) * edge;
+            for (j, (t, alpha)) in [
+                (0., 0.),
+                (0.045, 51.),
+                (0.12, 31.),
+                (0.76, 9.),
+                (0.96, 18.),
+                (1., 0.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = -edge + (bottom + edge) * t;
+                let pos = Pos2::new(
+                    c.0 + r * (0.977 * x - 0.212 * y),
+                    c.1 + r * (0.212 * x + 0.977 * y),
+                );
+                mesh.colored_vertex(
+                    pos,
+                    Color32::from_rgba_unmultiplied(202, 225, 248, (power * alpha) as u8),
+                );
+                if i > 0 && j > 0 {
+                    let k = i * 6 + j as u32;
+                    mesh.add_triangle(k - 7, k - 6, k);
+                    mesh.add_triangle(k - 7, k, k - 1);
+                }
+            }
+        }
+        self.painter.add(egui::Shape::mesh(mesh));
+    }
+
+    /// Reflection across the top lip of a recessed LCD.
+    pub fn lcd_glass(&self, rect: Rect) {
+        let mut mesh = egui::Mesh::default();
+        for (x, depth, alpha) in [
+            (0., 0.62, 24),
+            (0.24, 0.5, 36),
+            (0.68, 0.33, 20),
+            (1., 0.22, 8),
+        ] {
+            let start = mesh.vertices.len() as u32;
+            for (t, a) in [(0., alpha), (0.95, alpha / 2), (1., 0)] {
+                mesh.colored_vertex(
+                    rect.min + Vec2::new(x * rect.width(), t * depth * rect.height()),
+                    Color32::from_rgba_unmultiplied(190, 221, 230, a),
+                );
+            }
+            if start > 0 {
+                for k in start..start + 2 {
+                    mesh.add_triangle(k - 3, k, k + 1);
+                    mesh.add_triangle(k - 3, k + 1, k - 2);
+                }
+            }
+        }
+        self.painter.add(egui::Shape::mesh(mesh));
+    }
+
     /// Seven illuminated bars plus a decimal point, drawn without a font atlas.
     pub fn segments(
         &self,

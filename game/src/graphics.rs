@@ -52,15 +52,6 @@ impl Quality {
         }
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Low => "120 m shadows · Fewer details · Mirrors and particles off",
-            Self::Medium => "240 m shadows · Live mirrors · Detailed road and sky",
-            Self::High => "320 m shadows · Deeper contact shadows · Denser smoke and sparks",
-            Self::Ultra => "480 m shadows · More detailed distant cars · Highest particle count",
-        }
-    }
-
     /// Every detailed setting for this preset.
     pub fn video(self) -> Video {
         use Quality::*;
@@ -194,7 +185,7 @@ impl ShadowFilter {
         match self {
             Self::Hard => "Hard",
             Self::Soft => "Soft",
-            Self::Temporal => "Soft (temporal)",
+            Self::Temporal => "Temporal",
         }
     }
 }
@@ -211,7 +202,7 @@ impl TextureDetail {
     pub const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Full => "Full (6 GB+ video memory)",
+            Self::Full => "Full",
             Self::Half => "Half",
             Self::Quarter => "Quarter",
         }
@@ -247,7 +238,7 @@ impl ToneMap {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcesFitted => "ACES (default)",
+            Self::AcesFitted => "ACES",
             Self::AgX => "AgX",
             Self::TonyMcMapface => "Tony McMapface",
             Self::BlenderFilmic => "Blender Filmic",

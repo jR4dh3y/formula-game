@@ -729,11 +729,10 @@ fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: 
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut run.show_points, false, "Standings");
-                            ui.selectable_value(&mut run.show_points, true, "Points & progress");
-                            if !small {
-                                ui.colored_label(DIM, "Switch with arrow keys or LB / RB");
-                            }
+                            ui.selectable_value(&mut run.show_points, false, "Standings")
+                                .on_hover_text("Left arrow / LB");
+                            ui.selectable_value(&mut run.show_points, true, "Points & progress")
+                                .on_hover_text("Right arrow / RB");
                         });
                         if let Some(error) = &run.error {
                             ui.colored_label(Color32::LIGHT_RED, error);
@@ -770,7 +769,7 @@ fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: 
                                             });
                                         }
                                         if !finished {
-                                            ui.label("Finish the race to earn race XP.");
+                                            ui.label("Race XP    0");
                                         }
                                     });
                                 } else {
