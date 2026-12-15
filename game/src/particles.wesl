@@ -74,18 +74,27 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
         let projected = flow - ahead * dot(flow, ahead);
         let axis_x = normalize(select(right, projected, length(projected) > 0.01));
         let axis_y = cross(axis_x, ahead);
-        let length_x = mix(half.y, half.x, length(projected));
+        let dust = material.ambient.w < -0.5;
+        // Limit streaking across the asphalt when a puff is still small.
+        let stretch = select(min(half.x, 1.55 * half.y), half.x, dust);
+        let length_x = mix(half.y, stretch, length(projected));
         out.world_position = centre + axis_x * corner.x * length_x + axis_y * corner.y * half.y;
         out.axis_x = vec4(axis_x, distance);
         // Flat across the puff. Evaluate its lifetime and falloff once
         // per corner, before any overlapping smoke fragments are shaded.
-        let dust = material.ambient.w < -0.5;
         let radius = max(half.y, 0.001);
-        let near = smoothstep(0.55, 3.0 + 1.1 * radius, distance);
-        let life = smoothstep(0.0, 0.012, age) * (1.0 - smoothstep(0.36, 1.0, age));
-        let thickness = material.tint.a * (0.18 + 0.82 * strength) * life
+        // Keep the airborne trail visible behind the car in chase view.
+        // Soften nearby smoke before it fills the view.
+        let near = select(smoothstep(0.7, 1.5 + radius, distance),
+                          smoothstep(0.55, 3.0 + 1.1 * radius, distance), dust);
+        let life = smoothstep(0.0, select(0.041, 0.012, dust), age) * (1.0 - smoothstep(0.36, 1.0, age));
+        // Projected area shrinks looking down the slipstream. Conserve
+        // optical mass there without making a faint scrub into a lockup.
+        let column = min(2.0, half.x / max(length_x, 0.001));
+        let load = select(strength * mix(1.0, 3.1, smoothstep(0.15, 0.7, strength)) * mix(1.0, column, 0.65), 0.18 + 0.82 * strength, dust);
+        let thickness = material.tint.a * load * life
             * pow(0.3 / max(radius, 0.1), select(0.72, 0.86, dust));
-        let erosion = select(0.22, 0.10, dust) + 0.42 * age * age;
+        let erosion = select(0.46, 0.10, dust) + 0.42 * age * age;
         out.cloud = vec3(near, thickness, erosion);
     }
     out.position = position_world_to_clip(out.world_position);
@@ -176,19 +185,24 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Advection in metres. Neighbouring parcels share the same noise phase
     // and retain fine structure as they expand or the camera turns.
     let wind = vec3(0.45, select(0.65, 0.23, dust), 0.3);
-    let coord = (in.world_position - wind * age * 1.8) * 0.23;
+    let frequency = select(0.62, 0.23, dust);
+    let coord = (in.world_position - wind * age * 1.8) * frequency;
     let warp = textureSampleLevel(cloud_texture, cloud_sampler, coord * 0.61, 0.0);
     let shift = (warp.bga - 0.5) * 0.13;
+    // Vary the edge as well as the interior. Keep the envelope bounded
+    // by the same sphere used for depth clipping and early rejection.
+    let edge = select(0.48 * (1.0 - warp.g) * (1.0 - fill), 0.0, dust);
     let steps = select(5, 2, distance > 26.0 || radius < 0.32);
     let spacing = (back - front) / f32(steps);
     var sum = 0.0;
     var gradient = vec2(0.0);
     for (var i = 0; i < steps; i += 1) {
         let t = front + (f32(i) + 0.5) * spacing;
-        let field = textureSampleLevel(cloud_texture, cloud_sampler, coord + shift + ray * (t * 0.23), 0.0);
-        let shape = max(0.0, fill - (t / radius) * (t / radius));
+        let field = textureSampleLevel(cloud_texture, cloud_sampler, coord + shift + ray * (t * frequency), 0.0);
+        let shape = max(0.0, fill - edge - (t / radius) * (t / radius));
         let density = max(0.0, field.r * 1.23 + field.g * 0.46 - erosion);
-        let optical = shape * shape * density;
+        let billow = select(smoothstep(0.0, 0.54, density), 1.0, dust);
+        let optical = shape * shape * density * billow;
         gradient += (field.ba - 0.5) * optical;
         sum += optical;
     }
@@ -224,7 +238,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
         }
-        sunlight = sun.color.rgb * (0.3183 * (0.12 + 0.88 * shadow));
+        sunlight = sun.color.rgb * (0.3183 * (mix(select(0.6, 0.12, dust), 1.0, shadow)));
     }
     // Sunlight wraps well round a cloud, and the thick middle shades itself.
     let facing = dot(normal, to_sun);
@@ -235,7 +249,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Smoke scatters forward: thin edges glow when the sun is behind them.
     let glare = pow(max(dot(ray, to_sun), 0.0), 5.0) * buried * 0.55;
     let sky = material.ambient.rgb * (0.75 + 0.35 * normal.y) * (0.7 + 0.3 * buried) * 1.5;
-    let light = sunlight * (direct + glare) + sky;
+    // Light scattered through nearby smoke fills the sharp shadow cast by
+    // the wheel. The sky term still follows the weather and camera exposure.
+    let fill_light = select(0.72 + 0.18 * (1.0 - buried), 1.0, dust);
+    // Rubber smoke scatters incident sunlight over a wide angle.
+    let light = sunlight * (direct + glare) * select(0.10, 1.0, dust) + sky * fill_light;
     // Premultiplied: the light already carries its own coverage.
     return vec4(light * material.tint.rgb * view.exposure * alpha, alpha);
 }

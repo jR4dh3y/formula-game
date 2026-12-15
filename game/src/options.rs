@@ -14,6 +14,7 @@ pub struct Options {
     pub join: Option<String>,
     pub name: String,
     pub ai_cars: usize,
+    pub engine_only: bool,
     pub ai_power: f64,
     pub ai_power_explicit: bool,
     pub ai_style: racecraft_sim::AiStyle,
@@ -60,6 +61,7 @@ impl Options {
   --join ADDRESS      join IP:PORT or wss://server.onrender.com
   --name NAME         unique lobby driver name
   --ai-cars N         AI cars in a hosted room, 0-15 (default: 0)
+  --ai-style f1ce|racecraft   Classic (f1ce, default) or Racecraft AI
   --ai-power 0.50-1.00   AI engine power multiplier (default: 1.00)
   --test-driver       drive this online client with a scripted controller
   --test-lobby N      automatically ready/start once N test clients join
@@ -89,6 +91,7 @@ impl Options {
   --frames N --capture FILE   render N frames, save the last one, exit
   --benchmark DIR     20-second moving-start, selected field + sampled PNGs
   --benchmark-grid    hold the default grid for a worst-field GPU comparison
+  --engine-only       offline GEN26 with all power from the engine
   --benchmark-seed N  deterministic drive and screenshot seed (default: 24301)
   --benchmark-start M start distance along circuit in metres (default: 0)";
 
@@ -101,6 +104,7 @@ impl Options {
             join: None,
             name: format!("Driver-{:04x}", racecraft_net::random_id() as u16),
             ai_cars: 0,
+            engine_only: false,
             ai_power: 1.,
             ai_power_explicit: false,
             ai_style: racecraft_sim::AiStyle::F1ce,
@@ -169,6 +173,7 @@ impl Options {
                         .parse::<usize>()
                         .map_err(|_| "AI cars must be an integer from 0 to 15")?;
                 }
+                "--engine-only" => options.engine_only = true,
                 "--ai-power" => {
                     options.ai_power = number(value()?)?;
                     if !(0.5..=1.).contains(&options.ai_power) {

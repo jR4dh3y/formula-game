@@ -149,7 +149,12 @@ fn spa_probe(sky: &Image, grid: &Image) -> Image {
     let pixels = probe.data.as_mut().unwrap();
     let mask = grid.data.as_ref().unwrap();
     assert_eq!(pixels.len(), mask.len());
-    for (pixel, surface) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    for (pixel, surface) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<4>().0)
+    {
         if surface[3] != 0 {
             pixel.copy_from_slice(surface);
         }

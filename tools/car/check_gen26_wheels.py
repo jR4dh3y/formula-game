@@ -24,13 +24,28 @@ class Geometry:
 
     def array(self, index):
         attr = self.doc["accessors"][index]
-        view = self.doc["bufferViews"][attr["bufferView"]]
-        offset = self.start + view.get("byteOffset", 0) + attr.get("byteOffset", 0)
-        dtype = {5126: "<f4", 5125: "<u4", 5123: "<u2", 5121: "u1"}[
-            attr["componentType"]
-        ]
+
+        def read(item, kind, count, width):
+            view = self.doc["bufferViews"][item["bufferView"]]
+            offset = self.start + view.get("byteOffset", 0) + item.get("byteOffset", 0)
+            dtype = {5126: "<f4", 5125: "<u4", 5123: "<u2", 5121: "u1"}[kind]
+            return np.frombuffer(self.data, dtype, count * width, offset).reshape(
+                -1, width
+            )
+
         n = {"SCALAR": 1, "VEC3": 3}[attr["type"]]
-        return np.frombuffer(self.data, dtype, attr["count"] * n, offset).reshape(-1, n)
+        if "bufferView" in attr:
+            result = read(attr, attr["componentType"], attr["count"], n)
+        else:
+            result = np.zeros((attr["count"], n), dtype=np.float32)
+        if sparse := attr.get("sparse"):
+            result = result.copy()
+            indices = sparse["indices"]
+            rows = read(indices, indices["componentType"], sparse["count"], 1)
+            result[rows.ravel()] = read(
+                sparse["values"], attr["componentType"], sparse["count"], n
+            )
+        return result
 
     def mesh(self, name):
         node = self.nodes[name]
@@ -73,6 +88,9 @@ def check(path):
     for name in ["body", "front_flap"]:
         v, t, origin = g.mesh(name)
         body.append((v + origin, t))
+    links, link_faces, offset = g.mesh("suspension")
+    links = links + offset
+    mesh = g.doc["meshes"][g.nodes["suspension"]["mesh"]]
     failures = []
     for key, spec in meta["wheels"].items():
         w, faces, origin = g.mesh("wheel_" + key)
@@ -107,15 +125,33 @@ def check(path):
         for vertices, triangles in body:
             mask = (np.abs(vertices - centre) < [0.52, 0.48, 0.59]).all(axis=1)
             nearby.append(vertices[triangles[mask[triangles].any(axis=1)]])
-        triangles = np.vstack(nearby).reshape(-1, 3)
-        fixed = tree(triangles, np.arange(len(triangles)).reshape(-1, 3))
+        index = mesh["extras"]["targetNames"].index("travel_" + key)
+        delta = np.vstack(
+            [g.array(p["targets"][index]["POSITION"]) for p in mesh["primitives"]]
+        )
+        moving = delta[:, 1] > 0
+        if (
+            not np.isclose(delta[:, 1].max(), 0.1)
+            or np.any(links[moving, 0] * centre[0] <= 0)
+            or np.any(links[moving, 2] * centre[2] <= 0)
+        ):
+            raise ValueError(f"{path}: incorrect travel influence for {key}")
+        poses = {}
+        for travel in [-0.04, 0.0, 0.04]:
+            arms = (links + delta * (travel / 0.1))[link_faces]
+            triangles = np.vstack([*nearby, arms]).reshape(-1, 3)
+            poses[travel] = (
+                triangles,
+                tree(triangles, np.arange(len(triangles)).reshape(-1, 3)),
+                tree(arms.reshape(-1, 3), np.arange(arms.size // 3).reshape(-1, 3)),
+            )
         racks = (-0.36, -0.18, 0.0, 0.18, 0.36) if key.startswith("f") else (0.0,)
         for rack in racks:
             angle = math.atan2(
                 math.sin(rack), math.cos(rack) - centre[0] * math.sin(rack) / 3.4
             )
             steer = rotation(1, angle).T
-            for travel in [-0.04, 0.0, 0.04]:
+            for travel, (triangles, fixed, moving_links) in poses.items():
                 at = origin + [0.0, travel, 0.0]
                 spin = rotation(0, 7.0 * rack + 11.0 * travel).T
                 hit = tree(w @ spin @ steer + at, faces).overlap(fixed)
@@ -131,7 +167,7 @@ def check(path):
                             pts.round(3).tolist(),
                         )
                     )
-                if not tree(u @ steer + at, hardware).overlap(fixed):
+                if not tree(u @ steer + at, hardware).overlap(moving_links):
                     failures.append((key, "floating carrier", rack, travel))
     if failures:
         print(path, "FAIL", len(failures), failures[:5], flush=True)

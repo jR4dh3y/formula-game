@@ -350,15 +350,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
                 .after(bevy::asset::AssetEventSystems),
         )
         .add_systems(Last, capture);
-    textures::register_normal_scales(&mut app);
-    assets::watch_gpu_uploads(&mut app);
-    if !(cfg!(test) || capture_run) {
-        // A scene's meshes and textures reach the GPU over a few frames rather
-        // than stalling one. Capture runs count frames and need them at once.
-        app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
-            8 << 20,
-        ));
-    }
+    textures::register_texture_hints(&mut app);
+    // Stage imports in meshes::prepare and textures::prepare. A second global
+    // upload cap can leave the track and cars undrawn in interactive races.
     if profile {
         // F1_PROFILE=1 logs per-pass CPU/GPU render timings every few seconds.
         app.add_plugins((
