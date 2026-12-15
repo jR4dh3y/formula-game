@@ -1,219 +1,727 @@
-//! Compare a clean frame from this camera with the same paused scene.
-//! Only the reference is read back. Moving the divider crops the texture.
+//! The settings list and full-window inspector share one set of choices.
 use super::*;
-use crate::graphics::{Quality, Video};
-use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use crate::graphics::{AntiAlias, Level, Quality, ShadowFilter, TextureDetail, ToneMap, Video};
 
 pub(super) struct Comparison {
     pub(super) original: (Quality, Video),
-    requested: Option<Entity>,
-    image: Option<egui::ColorImage>,
-    texture: Option<egui::TextureHandle>,
-    started: std::time::Instant,
-    split: f32,
 }
-
 impl Comparison {
-    pub(super) fn begin(frontend: &Frontend) -> Self {
+    pub(super) fn begin(menu: &Frontend) -> Self {
         Self {
-            original: (frontend.graphics, frontend.video),
-            requested: None,
-            image: None,
-            texture: None,
-            started: std::time::Instant::now(),
-            split: 0.5,
+            original: (menu.graphics, menu.video),
         }
     }
 }
 
-fn captured(event: On<ScreenshotCaptured>, mut menu: ResMut<Frontend>) {
-    let Some(state) = menu
-        .compare
-        .as_mut()
-        .filter(|s| s.requested == Some(event.entity))
-    else {
-        return;
-    };
-    if let Ok(image) = event.image.clone().try_into_dynamic() {
-        let pixels = image.into_rgba8();
-        state.image = Some(egui::ColorImage::from_rgba_unmultiplied(
-            [pixels.width() as usize, pixels.height() as usize],
-            &pixels,
-        ));
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Group {
+    #[default]
+    Image,
+    Shadows,
+    Track,
+    Lens,
+    Colour,
+}
+impl Group {
+    const GRAPHICS: [Self; 3] = [Self::Image, Self::Shadows, Self::Track];
+    const EFFECTS: [Self; 2] = [Self::Lens, Self::Colour];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Shadows => "Shadows",
+            Self::Track => "Track",
+            Self::Lens => "Lens",
+            Self::Colour => "Colour",
+        }
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, menu: &mut Frontend, commands: &mut Commands) {
-    let Some(mut state) = menu.compare.take() else {
+// A choice changes just its own field, including when the rest is custom.
+struct Row {
+    group: Group,
+    title: &'static str,
+    field: &'static str,
+    choices: fn(Video) -> Vec<(&'static str, Video)>,
+}
+macro_rules! row {
+    ($group:ident,$title:literal,$field:ident,$options:expr) => {
+        Row {
+            group: Group::$group,
+            title: $title,
+            field: stringify!($field),
+            choices: |v| {
+                ($options)
+                    .into_iter()
+                    .map(|(name, value)| (name, Video { $field: value, ..v }))
+                    .collect()
+            },
+        }
+    };
+}
+const SWITCH: [(&str, bool); 2] = [("Off", false), ("On", true)];
+const DETAIL: [(&str, Level); 3] = [
+    ("Low", Level::Low),
+    ("Medium", Level::Medium),
+    ("High", Level::High),
+];
+fn strengths(values: [f32; 4]) -> impl Iterator<Item = (&'static str, f32)> {
+    ["Off", "Low", "Medium", "High"].into_iter().zip(values)
+}
+const ROWS: &[Row] = &[
+    Row {
+        group: Group::Image,
+        title: "Preset",
+        field: "preset",
+        choices: |_| Quality::ALL.map(|q| (q.label(), q.video())).to_vec(),
+    },
+    row!(
+        Image,
+        "Anti-aliasing",
+        anti_alias,
+        AntiAlias::ALL.map(|a| (a.label(), a))
+    ),
+    row!(
+        Image,
+        "Sharpening",
+        sharpening,
+        strengths([0., 0.1, 0.18, 0.4])
+    ),
+    row!(
+        Image,
+        "Textures",
+        texture,
+        TextureDetail::ALL.map(|t| (t.label(), t))
+    ),
+    row!(Image, "Opponent detail", ai_detail, DETAIL),
+    row!(Image, "Sky lighting", sky, DETAIL),
+    row!(Image, "Reflections", cinematic_lighting, SWITCH),
+    row!(
+        Shadows,
+        "Resolution",
+        shadow_resolution,
+        [
+            ("512", 512),
+            ("1024", 1024),
+            ("2048", 2048),
+            ("4096", 4096),
+            ("8192", 8192)
+        ]
+    ),
+    row!(
+        Shadows,
+        "Distance",
+        shadow_distance,
+        [
+            ("30 m", 30.),
+            ("120 m", 120.),
+            ("240 m", 240.),
+            ("320 m", 320.),
+            ("480 m", 480.),
+            ("600 m", 600.)
+        ]
+    ),
+    row!(
+        Shadows,
+        "Cascades",
+        shadow_cascades,
+        [("1", 1), ("2", 2), ("3", 3), ("4", 4)]
+    ),
+    row!(
+        Shadows,
+        "Filtering",
+        shadow_filter,
+        ShadowFilter::ALL.map(|s| (s.label(), s))
+    ),
+    row!(Shadows, "Contact shadows", contact_shadows, SWITCH),
+    row!(
+        Shadows,
+        "Ambient occlusion",
+        ambient_occlusion,
+        Level::ALL.map(|l| (l.label(), l))
+    ),
+    row!(Track, "Asphalt detail", surface_detail, SWITCH),
+    row!(Track, "Haze", haze, strengths([0., 0.05, 0.105, 0.24])),
+    row!(
+        Track,
+        "Smoke & sparks",
+        effects,
+        Level::ALL.map(|l| (l.label(), l))
+    ),
+    row!(Track, "Cockpit mirrors", mirrors, SWITCH),
+    row!(Track, "Camera motion", camera_motion, SWITCH),
+    row!(
+        Lens,
+        "Motion blur",
+        motion_blur,
+        strengths([0., 0.17, 0.24, 0.45])
+    ),
+    row!(Lens, "Glow", bloom, strengths([0., 0.04, 0.1, 0.22])),
+    row!(
+        Lens,
+        "Vignette",
+        vignette,
+        strengths([0., 0.12, 0.25, 0.45])
+    ),
+    row!(
+        Lens,
+        "Colour fringing",
+        chromatic_aberration,
+        strengths([0., 0.04, 0.1, 0.25])
+    ),
+    row!(Lens, "Depth of field", depth_of_field, SWITCH),
+    row!(Lens, "Bokeh", bokeh, SWITCH),
+    row!(
+        Lens,
+        "Focus distance",
+        focus_distance,
+        [
+            ("1 m", 1.),
+            ("5 m", 5.),
+            ("15 m", 15.),
+            ("30 m", 30.),
+            ("80 m", 80.),
+            ("200 m", 200.),
+            ("500 m", 500.)
+        ]
+    ),
+    row!(
+        Colour,
+        "Tone mapping",
+        tonemapping,
+        ToneMap::ALL.map(|t| (t.label(), t))
+    ),
+    row!(
+        Colour,
+        "Exposure",
+        exposure,
+        [
+            ("-3 EV", -3.),
+            ("-2 EV", -2.),
+            ("-1 EV", -1.),
+            ("0 EV", 0.),
+            ("+1 EV", 1.),
+            ("+2 EV", 2.),
+            ("+3 EV", 3.)
+        ]
+    ),
+    row!(
+        Colour,
+        "Saturation",
+        saturation,
+        [
+            ("Mono", 0.),
+            ("Muted", 0.75),
+            ("Natural", 1.),
+            ("Rich", 1.035),
+            ("Vivid", 1.25),
+            ("Max", 2.)
+        ]
+    ),
+    row!(
+        Colour,
+        "Contrast",
+        contrast,
+        [
+            ("Soft", 0.5),
+            ("Natural", 1.),
+            ("Rich", 1.018),
+            ("Deep", 1.2),
+            ("Max", 1.5)
+        ]
+    ),
+    row!(
+        Colour,
+        "Temperature",
+        temperature,
+        [
+            ("Cold", -1.),
+            ("Cool", -0.4),
+            ("Neutral", 0.),
+            ("Warm", 0.4),
+            ("Hot", 1.)
+        ]
+    ),
+];
+
+impl Row {
+    fn disabled(&self, v: Video) -> Option<&'static str> {
+        match self.field {
+            "contact_shadows" | "ambient_occlusion" if v.anti_alias == AntiAlias::Msaa4 => {
+                Some("Off with MSAA")
+            }
+            "bokeh" | "focus_distance" if !v.depth_of_field => Some("Depth of field off"),
+            _ => None,
+        }
+    }
+    fn label(&self, v: Video) -> &'static str {
+        if let Some(reason) = self.disabled(v) {
+            return reason;
+        }
+        if self.field == "shadow_filter"
+            && v.shadow_filter == ShadowFilter::Temporal
+            && v.anti_alias != AntiAlias::Taa
+        {
+            return "Soft";
+        }
+        (self.choices)(v)
+            .into_iter()
+            .find(|(_, value)| *value == v)
+            .map_or("Custom", |(name, _)| name)
+    }
+}
+
+pub(super) struct Preview {
+    pub(super) ids: Option<[egui::TextureId; 2]>,
+    pub(super) live: usize,
+    pub(super) aspect: f32,
+    pub(super) frozen_aspect: f32,
+    pub(super) live_aspect: f32,
+    pub(super) baseline: Option<Video>,
+    row: usize,
+    previous_quality: Quality,
+    dragging_split: bool,
+    split: f32,
+    zoom: f32,
+    center: egui::Pos2,
+}
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            ids: None,
+            live: 0,
+            aspect: 16. / 9.,
+            frozen_aspect: 16. / 9.,
+            live_aspect: 16. / 9.,
+            baseline: None,
+            row: 1,
+            previous_quality: Quality::default(),
+            dragging_split: false,
+            split: 0.5,
+            zoom: 1.,
+            center: egui::pos2(0.5, 0.5),
+        }
+    }
+}
+impl Preview {
+    fn select(&mut self, index: usize) {
+        if self.row != index {
+            self.row = index;
+            self.baseline = None;
+            self.split = 0.5;
+        }
+    }
+    fn change(&mut self, index: usize, old: Video, new: Video) {
+        self.select(index);
+        if new == old {
+            return;
+        }
+        if self.baseline.is_none() && self.ids.is_some() {
+            self.live = 1 - self.live;
+            self.baseline = Some(old);
+            self.split = 0.5;
+        }
+        if self.baseline == Some(new) {
+            self.baseline = None;
+        }
+    }
+}
+
+fn apply(menu: &mut Frontend, video: Video) {
+    menu.video = video;
+    if let Some(p) = video.preset() {
+        menu.graphics = p;
+    }
+}
+
+fn choices(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
+    let row = &ROWS[index];
+    let video = menu.video;
+    let disabled = row.disabled(video);
+    ui.add_enabled_ui(disabled.is_none(), |ui| {
+        let combo = egui::ComboBox::from_id_salt(("video", index))
+            .width(ui.available_width().min(232.))
+            .selected_text(row.label(video))
+            .show_ui(ui, |ui| values(ui, menu, index));
+        if combo.response.clicked() {
+            menu.preview.select(index);
+        }
+    });
+}
+
+fn values(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
+    let row = &ROWS[index];
+    let video = menu.video;
+    let current = row.label(video);
+    for (name, value) in (row.choices)(video) {
+        let unavailable = row.field == "shadow_filter"
+            && value.shadow_filter == ShadowFilter::Temporal
+            && video.anti_alias != AntiAlias::Taa;
+        let selected = current == name;
+        let button =
+            egui::Button::selectable(selected, if unavailable { "Temporal (TAA)" } else { name });
+        if ui.add_enabled(!unavailable, button).clicked() {
+            if menu.preview.baseline.is_none() || index != menu.preview.row {
+                menu.preview.previous_quality = menu.graphics;
+            }
+            menu.preview.change(index, video, value);
+            apply(menu, value);
+        }
+    }
+}
+
+fn zoom(ui: &mut egui::Ui, p: &mut Preview) {
+    for (n, text) in [(1., "1×"), (2., "2×"), (4., "4×")] {
+        if ui.selectable_value(&mut p.zoom, n, text).clicked() && n == 1. {
+            p.center = egui::pos2(0.5, 0.5);
+        }
+    }
+}
+
+fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
+    let p = &mut menu.preview;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0, WELL);
+    let Some(ids) = p.ids else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Waiting for track",
+            egui::FontId::proportional(16.),
+            DIM,
+        );
         return;
     };
-    if state.requested.is_none() {
-        state.requested = Some(
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(captured)
-                .id(),
+    let drag = ui.interact(rect, ui.id().with("scene"), egui::Sense::click_and_drag());
+    let compare = p.baseline.is_some();
+    let handle_x = rect.left() + rect.width() * p.split;
+    let near = |at: egui::Pos2| (at.x - handle_x).abs() < 22.;
+    if drag.drag_started() || drag.clicked() {
+        p.dragging_split =
+            compare && (p.zoom == 1. || ui.input(|i| i.pointer.press_origin()).is_some_and(near));
+    }
+    if compare && p.dragging_split {
+        if let Some(pos) = drag.interact_pointer_pos() {
+            p.split = ((pos.x - rect.left()) / rect.width()).clamp(0., 1.);
+        }
+    } else if p.zoom > 1. {
+        p.center -= drag.drag_delta() / rect.size() / p.zoom;
+    }
+    if !drag.dragged() {
+        p.dragging_split = false;
+    }
+    if compare && (p.dragging_split || drag.hover_pos().is_some_and(near) || p.zoom == 1.) {
+        drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    } else if p.zoom > 1. {
+        drag.on_hover_cursor(egui::CursorIcon::Grab);
+    }
+    let half = 0.5 / p.zoom;
+    p.center = p
+        .center
+        .clamp(egui::pos2(half, half), egui::pos2(1. - half, 1. - half));
+    let uv = egui::Rect::from_center_size(p.center, egui::Vec2::splat(2. * half));
+    // The camera keeps a vertical FOV. Crop the wider view around its
+    // optical centre so the split shows the same rays after a resize.
+    let crop = |aspect: f32| {
+        let x = |u: f32| 0.5 + (u - 0.5) * p.aspect / aspect;
+        egui::Rect::from_min_max(
+            egui::pos2(x(uv.min.x), uv.min.y),
+            egui::pos2(x(uv.max.x), uv.max.y),
+        )
+    };
+    painter.image(ids[p.live], rect, crop(p.live_aspect), Color32::WHITE);
+    let row = &ROWS[p.row];
+    let badge = |anchor, align, text: &str| {
+        let galley =
+            painter.layout_no_wrap(text.into(), egui::FontId::proportional(15.), Color32::WHITE);
+        let label = egui::Align2::anchor_size(align, anchor, galley.size() + egui::vec2(20., 10.));
+        painter.rect_filled(label, 2, Color32::from_black_alpha(218));
+        painter.galley(label.min + egui::vec2(10., 5.), galley, Color32::WHITE);
+    };
+    if let Some(old) = p.baseline {
+        let x = rect.left() + rect.width() * p.split;
+        let mut left = rect;
+        left.max.x = x;
+        painter.with_clip_rect(left).image(
+            ids[1 - p.live],
+            rect,
+            crop(p.frozen_aspect),
+            Color32::WHITE,
+        );
+        painter.vline(x, rect.y_range(), egui::Stroke::new(2., Color32::WHITE));
+        badge(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "‹  ›",
+        );
+        badge(
+            rect.left_top() + egui::vec2(9., 9.),
+            egui::Align2::LEFT_TOP,
+            row.label(old),
         );
     }
-    if let Some(image) = state.image.take() {
-        state.texture = Some(ui.ctx().load_texture(
-            "graphics-reference",
-            image,
-            egui::TextureOptions::LINEAR,
-        ));
-    }
-    let Some(texture) = state.texture.as_ref() else {
-        if state.started.elapsed().as_secs() >= 5 {
-            menu.error = Some("Preview unavailable. Try again when loading finishes.".into());
-        } else {
-            menu.compare = Some(state);
+    badge(
+        rect.right_top() + egui::vec2(-9., 9.),
+        egui::Align2::RIGHT_TOP,
+        row.label(menu.video),
+    );
+}
+
+fn controls(ui: &mut egui::Ui, menu: &mut Frontend, groups: &[Group]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        for &group in groups {
+            if ui
+                .selectable_label(ROWS[menu.preview.row].group == group, group.name())
+                .clicked()
+            {
+                menu.preview
+                    .select(ROWS.iter().position(|r| r.group == group).unwrap());
+            }
         }
-        return;
+    });
+    ui.add_space(5.);
+    let group = ROWS[menu.preview.row].group;
+    for (index, row) in ROWS.iter().enumerate().filter(|(_, r)| r.group == group) {
+        let active = index == menu.preview.row;
+        let response = egui::Frame::new()
+            .inner_margin(6)
+            .fill(if active { HOUSING_EDGE } else { BACKDROP })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let width = ui.available_width();
+                let layout = if width < 332. {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(egui::vec2(width, 32.), layout, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    let label_width = if width < 332. {
+                        width
+                    } else {
+                        (width * 0.47).max(width - 237.)
+                    };
+                    let (label, response) =
+                        ui.allocate_exact_size(egui::vec2(label_width, 32.), egui::Sense::click());
+                    ui.painter().text(
+                        label.left_center() + egui::vec2(7., 0.),
+                        egui::Align2::LEFT_CENTER,
+                        row.title,
+                        egui::FontId::proportional(16.),
+                        if active { Color32::WHITE } else { DIM },
+                    );
+                    if response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        menu.preview.select(index);
+                    }
+                    choices(ui, menu, index);
+                });
+            })
+            .response;
+        if active {
+            ui.painter().vline(
+                response.rect.left() + 1.5,
+                response.rect.y_range(),
+                egui::Stroke::new(3., RED),
+            );
+        }
+    }
+}
+
+fn inspector(ui: &mut egui::Ui, menu: &mut Frontend, enabled: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.strong(ROWS[menu.preview.row].title);
+        ui.add_space(8.);
+        zoom(ui, &mut menu.preview);
+    });
+    ui.add_space(5.);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, width / menu.preview.aspect),
+        egui::Sense::hover(),
+    );
+    scene(ui, rect, menu);
+    ui.add_space(4.);
+    let index = menu.preview.row;
+    if ROWS[index].disabled(menu.video).is_none() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+            values(ui, menu, index);
+        });
+        ui.add_space(5.);
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                enabled && menu.preview.ids.is_some(),
+                egui::Button::new("Compare on track").fill(RED),
+            )
+            .clicked()
+        {
+            menu.compare = Some(Comparison::begin(menu));
+        }
+        if let Some(old) = menu.preview.baseline {
+            if ui.button("Undo").clicked() {
+                menu.graphics = menu.preview.previous_quality;
+                apply(menu, old);
+                menu.preview.baseline = None;
+            }
+        }
+    });
+}
+
+pub(super) fn panel(
+    ui: &mut egui::Ui,
+    menu: &mut Frontend,
+    session: &mut Session,
+    multiplayer: bool,
+) {
+    let groups: &[Group] = if menu.tab == Tab::Effects {
+        &Group::EFFECTS
+    } else {
+        &Group::GRAPHICS
     };
-    let mut close = false;
-    let mut undo = false;
+    if !groups.contains(&ROWS[menu.preview.row].group) {
+        menu.preview
+            .select(ROWS.iter().position(|r| r.group == groups[0]).unwrap());
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12., 4.);
+        ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+        if ui.available_width() >= 752. {
+            ui.columns(2, |columns| {
+                controls(&mut columns[1], menu, groups);
+                inspector(&mut columns[0], menu, !multiplayer);
+            });
+        } else {
+            inspector(ui, menu, !multiplayer);
+            ui.add_space(6.);
+            controls(ui, menu, groups);
+        }
+        ui.add_space(8.);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if menu.tab == Tab::Graphics {
+                ui.checkbox(&mut menu.vsync, "VSync");
+                ui.checkbox(&mut session.show_performance, "Show FPS  ·  F3");
+            } else if ui.button("Reset image effects").clicked() {
+                reset_image_effects(&mut menu.video);
+                menu.preview.baseline = None;
+            }
+        });
+    });
+}
+
+pub(super) fn show(ui: &mut egui::Ui, menu: &mut Frontend) {
     egui::Panel::bottom("compare-actions")
         .frame(egui::Frame::new().fill(BACKDROP).inner_margin(10))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
-                presets(ui, menu);
-                undo = ui.button("Cancel").clicked();
-                close = ui.button("Keep").clicked();
+                ui.spacing_mut().button_padding = egui::vec2(9., 6.);
+                egui::ComboBox::from_id_salt("setting")
+                    .width(194.)
+                    .selected_text(ROWS[menu.preview.row].title)
+                    .show_ui(ui, |ui| {
+                        for (index, row) in ROWS.iter().enumerate() {
+                            if ui
+                                .selectable_label(index == menu.preview.row, row.title)
+                                .clicked()
+                            {
+                                menu.preview.select(index);
+                                menu.tab = if Group::EFFECTS.contains(&row.group) {
+                                    Tab::Effects
+                                } else {
+                                    Tab::Graphics
+                                };
+                            }
+                        }
+                    });
+                ui.allocate_ui(egui::vec2(190., 32.), |ui| {
+                    choices(ui, menu, menu.preview.row)
+                });
+                zoom(ui, &mut menu.preview);
+                if ui.button("Cancel").clicked() {
+                    menu.cancel_compare();
+                }
+                if ui.add(egui::Button::new("Keep").fill(RED)).clicked() {
+                    menu.compare = None;
+                }
             });
         });
-    let scene = ui.available_rect_before_wrap();
-    let mut viewport = ui.ctx().content_rect();
-    // Only accept drags above the action bar. Sample the source at the same
-    // pixel coordinates as the live image, including the area under the bar.
-    viewport.max.y = scene.bottom().min(viewport.bottom());
-    let before = state.original.1.preset().map_or("Custom", Quality::label);
-    let now = menu.video.preset().map_or("Custom", Quality::label);
-    wipe(
+    let rect = ui.available_rect_before_wrap();
+    let w = rect.width().min(rect.height() * menu.preview.aspect);
+    ui.painter().rect_filled(rect, 0, Color32::BLACK);
+    scene(
         ui,
-        viewport,
-        ui.ctx().content_rect(),
-        texture,
-        [before, now],
-        &mut state.split,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(w, w / menu.preview.aspect)),
+        menu,
     );
-    if undo {
-        (menu.graphics, menu.video) = state.original;
-    } else if !close {
-        menu.compare = Some(state);
-    }
 }
 
-pub(super) fn presets(ui: &mut egui::Ui, menu: &mut Frontend) {
-    for quality in Quality::ALL {
-        let active = menu.video.preset() == Some(quality);
-        if ui
-            .selectable_label(active, quality.label())
-            .on_hover_text(quality.description())
-            .clicked()
-        {
-            menu.graphics = quality;
-            menu.video = quality.video();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_choice_round_trips_and_only_the_preset_changes_multiple_fields() {
+        let video = Video {
+            depth_of_field: true,
+            ..Quality::High.video()
+        };
+        let source = serde_json::to_value(video).unwrap();
+        assert_eq!(ROWS.len(), source.as_object().unwrap().len() + 1);
+        let mut fields = std::collections::HashSet::new();
+        for row in &ROWS[1..] {
+            let mut field = None;
+            for (label, choice) in (row.choices)(video) {
+                assert_eq!(row.label(choice), label, "{}", row.title);
+                let mut sanitized = choice;
+                sanitized.sanitize();
+                assert_eq!(sanitized, choice);
+                let changed = serde_json::to_value(choice).unwrap();
+                for (name, value) in source.as_object().unwrap() {
+                    if value != &changed[name] {
+                        assert_eq!(*field.get_or_insert(name), name);
+                    }
+                }
+            }
+            assert_eq!(field.unwrap(), row.field);
+            assert!(fields.insert(row.field), "{}", row.title);
         }
     }
-}
 
-fn wipe(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    full: egui::Rect,
-    reference: &egui::TextureHandle,
-    names: [&str; 2],
-    split: &mut f32,
-) {
-    let drag = ui
-        .interact(rect, ui.id().with("split"), egui::Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    if let Some(pos) = drag.interact_pointer_pos() {
-        *split = ((pos.x - rect.left()) / rect.width()).clamp(0., 1.);
-    }
-    let x = rect.left() + rect.width() * *split;
-    let painter = ui.painter_at(rect);
-    let mut left = rect;
-    left.max.x = x;
-    painter.with_clip_rect(left).image(
-        reference.id(),
-        full,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        Color32::WHITE,
-    );
-    painter.vline(x, rect.y_range(), egui::Stroke::new(2., Color32::WHITE));
-    let point = egui::pos2(x, rect.center().y);
-    painter.circle_filled(point, 16., Color32::WHITE);
-    for d in [-1., 1.] {
-        let at = |dx, dy| point + egui::vec2(dx * d, dy);
-        painter.add(egui::Shape::line(
-            vec![at(4., -5.), at(9., 0.), at(4., 5.)],
-            egui::Stroke::new(2., WELL),
-        ));
-        let origin = if d < 0. {
-            rect.left_top()
-        } else {
-            rect.right_top()
+    #[test]
+    fn comparing_several_aa_methods_preserves_the_first_frame_until_switching_rows() {
+        let mut p = Preview {
+            ids: Some([egui::TextureId::User(1), egui::TextureId::User(2)]),
+            ..default()
         };
-        let center = origin + egui::vec2(-d * 54., 23.);
-        painter.rect_filled(
-            egui::Rect::from_center_size(center, egui::vec2(90., 28.)),
-            4.,
-            Color32::from_black_alpha(214),
-        );
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            names[usize::from(d > 0.)],
-            egui::FontId::proportional(16.),
-            Color32::WHITE,
-        );
+        let first = Quality::High.video();
+        let mut current = first;
+        for method in [AntiAlias::Fxaa, AntiAlias::Smaa, AntiAlias::Msaa4] {
+            let next = Video {
+                anti_alias: method,
+                ..current
+            };
+            p.change(1, current, next);
+            current = next;
+            assert_eq!(p.baseline, Some(first));
+            assert_eq!(p.live, 1);
+        }
+        let sharper = Video {
+            sharpening: 0.4,
+            ..current
+        };
+        p.change(2, current, sharper);
+        assert_eq!(p.baseline, Some(current));
+        assert_eq!(p.live, 0);
+        p.change(2, sharper, current);
+        assert!(p.baseline.is_none());
     }
-}
-
-/// Same Spa benchmark tick (213), track mesh and camera at Medium and High.
-pub(super) fn examples(ui: &mut egui::Ui) {
-    let id = egui::Id::new("spa-presets");
-    let textures = ui
-        .ctx()
-        .data(|d| d.get_temp::<[egui::TextureHandle; 2]>(id))
-        .unwrap_or_else(|| {
-            let pair = [
-                include_bytes!("../../menu/spa-medium.jpg").as_slice(),
-                include_bytes!("../../menu/spa-high.jpg").as_slice(),
-            ]
-            .map(|bytes| {
-                let img = Image::from_buffer(
-                    bytes,
-                    bevy::image::ImageType::Extension("jpg"),
-                    bevy::image::CompressedImageFormats::NONE,
-                    true,
-                    bevy::image::ImageSampler::linear(),
-                    default(),
-                )
-                .expect("embedded Spa JPEG")
-                .try_into_dynamic()
-                .unwrap()
-                .into_rgba8();
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width() as usize, img.height() as usize],
-                    &img,
-                );
-                ui.ctx()
-                    .load_texture("spa-example", pixels, egui::TextureOptions::LINEAR)
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(id, pair.clone()));
-            pair
-        });
-    let width = ui.available_width().min(972.);
-    let rect = ui
-        .add(egui::Image::new((
-            textures[1].id(),
-            egui::vec2(width, width * 420. / 972.),
-        )))
-        .rect;
-    let mut split = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.5);
-    wipe(ui, rect, rect, &textures[0], ["Medium", "High"], &mut split);
-    ui.data_mut(|d| d.insert_temp(id, split));
 }

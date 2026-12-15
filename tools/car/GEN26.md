@@ -30,8 +30,10 @@ Open a team project, select **Rig controls** in the Outliner and expand
 
 - **spin** rotates the tyres, rims, hubs and brake discs in radians.
 - **steer** turns the front wheels, their uprights, the steering wheel and the driver's hands.
-- **travel** moves all four assemblies vertically in metres for inspection.
+- **travel** moves all four uprights and the outer ends of the suspension links vertically in metres for inspection. The inner pickups stay on the chassis.
 - **aero** moves the front and rear flaps from 0 to 1.
+
+The suspension mesh has four signed shape keys in FL, FR, RL, RR order. Each key raises its outer pickup by 100 mm at weight 1. The game sets each weight from that wheel’s vertical travel, independently of steering and spin. Both car detail levels use the same convention.
 
 Before export the rig fits a common axle to both sidewalls of each
 full-detail tyre. It removes the tilt baked into the static mesh and
@@ -51,9 +53,8 @@ the Blender objects on their geometry will break this relationship.
 
 Hide `wheel_fl` to inspect `upright_fl`. Its stub axle, bearing, brake duct
 and housing follow steering and travel. Spin moves the rim, tyre and disc.
-The arms remain part of the chassis, so the pickup heights and clearance
-around the carrier are a visual approximation. No suspension constraints
-or changes to the game's physics are required.
+The separate suspension mesh interpolates vertical movement along the links.
+This visual approximation leaves the simulation and steering geometry unchanged.
 
 Run the Blender clearance check on the exported cars from the repository root.
 Append one or more donor names after the asset directory for a subset.
@@ -64,7 +65,7 @@ blender -b --factory-startup --python-exit-code 1 -P tools/car/check_gen26_wheel
 
 The check reads the GLB triangles at both detail levels. It measures tread
 runout and tests the rotating surfaces against the housing at six spin angles.
-It also checks wheel clearance and carrier contact with the chassis at sampled
+It also checks wheel clearance and carrier contact with the moving links at sampled
 steering angles and at neutral, 40 mm bump and 40 mm droop.
 
 ## Body and active wings

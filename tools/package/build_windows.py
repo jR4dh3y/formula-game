@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a single-file Windows game with bundled assets and no installer."""
 import argparse
-from drift_assets import copy_drift_assets
+from private_assets import refuse_private, standard_tracks
 import hashlib
 import json
 import os
@@ -112,22 +112,19 @@ def main():
     cargo = ["cargo"] + (["--config", args.cargo_config] if args.cargo_config else [])
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     assets = Path(os.environ.get("F1_PACKAGE_ASSETS", ROOT / "assets")).resolve()
+    tracks = standard_tracks(assets)
     required = [
-        *(Path("cars") / car / name for car in ("rb6", "gen22")
-          for name in ("car.json", "car.glb")),
-        *(Path("cars/gen22") / name for name in ("car_lod1.glb", "teams.json")),
-        *(Path("cars/gen22/tyres") / lod / (compound + ".png")
-          for lod in ("", "lod1") for compound in ("soft", "medium", "hard")),
-        *(Path("tracks/spa") / name for name in ("track.json", "collision.bin", "visual.glb")),
+        *(Path("cars/gen26") / name for name in ("car.glb","car_lod1.glb","car.json","teams.json")),
+        *(Path("tracks") / track / name for track in tracks
+          for name in ("track.json", "collision.bin", "visual.glb")),
     ]
+    car = assets / "cars/gen26"
+    required += [path.relative_to(assets) for path in sorted(car.rglob("*"))
+                 if path.is_file() and path.relative_to(assets) not in required]
     for name in required:
+        refuse_private(assets / name)
         if not (assets / name).is_file():
             raise FileNotFoundError(assets / name)
-    if (assets / "cars/gen22/car_lod2.glb").is_file():
-        for compound in ("soft", "medium", "hard"):
-            path = assets / "cars/gen22/tyres/lod2" / f"{compound}.png"
-            if not path.is_file():
-                raise FileNotFoundError(path)
     if not args.skip_build and args.target == TARGET:
         prepare_gnu_texture_kernels(cargo)
         subprocess.run(cargo + ["build", "--release", "--locked", "-p",
@@ -152,13 +149,6 @@ def main():
             destination = package / "assets" / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(assets / path, destination)
-        has_drift = copy_drift_assets(assets, package / "assets")
-        # The 2026 car is optional: the menu only offers installed cars.
-        if (assets / "cars/gen26/car.json").is_file():
-            shutil.copytree(assets / "cars/gen26", package / "assets/cars/gen26")
-        liveries = assets / "cars/gen22/liveries"
-        if liveries.is_dir():
-            shutil.copytree(liveries, package / "assets/cars/gen22/liveries")
         (package / "Play.cmd").write_text(
             '@echo off\ncd /d "%~dp0"\n'
             'if not defined F1_SETTINGS set "F1_SETTINGS=%LOCALAPPDATA%\\f1-racecraft\\preferences.json"\n'
@@ -183,7 +173,7 @@ def main():
         (package / "BUILD.json").write_text(json.dumps({
             "source": "https://github.com/jR4dh3y/formula-game",
             "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-            "target": args.target, "experimental": False, "tracks": ["spa", "driftpark"] if has_drift else ["spa"],
+            "target": args.target, "experimental": False, "tracks": tracks,
             "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
             "assets_sha256": {path.as_posix(): hashlib.sha256((assets / path).read_bytes()).hexdigest()
                               for path in required},

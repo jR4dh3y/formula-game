@@ -95,11 +95,14 @@ fn rendered_track_lap() {
             contacts: 0,
             jumps: 0,
             max_height_step: 0.,
+            travel_min: Vec4::splat(f32::INFINITY),
+            travel_max: Vec4::splat(f32::NEG_INFINITY),
         })
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             Duration::from_secs_f64(1. / 60.),
         ))
         .add_systems(PreUpdate, advance.after(controls::update))
+        .add_systems(Update, measure_travel.after(assets::sync_cars))
         .add_systems(Update, snap_camera.before(camera::update))
         .add_systems(Update, spectator_camera.after(camera::update));
     assert!(app.run().is_success());
@@ -120,6 +123,21 @@ struct Probe {
     contacts: usize,
     jumps: usize,
     max_height_step: f64,
+    travel_min: Vec4,
+    travel_max: Vec4,
+}
+
+fn measure_travel(
+    mut probe: ResMut<Probe>,
+    suspension: Query<&bevy::mesh::morph::MorphWeights, With<assets::Suspension>>,
+) {
+    if probe.frame > 1 {
+        let weights = suspension.single().expect("GEN26 suspension mesh");
+        assert_eq!(weights.weights().len(), 4);
+        let travel = Vec4::from_slice(weights.weights()) * 100.;
+        probe.travel_min = probe.travel_min.min(travel);
+        probe.travel_max = probe.travel_max.max(travel);
+    }
 }
 
 fn advance(
@@ -132,6 +150,10 @@ fn advance(
         &bevy::gltf::GltfMaterialName,
         Option<&bevy::light::NotShadowCaster>,
     )>,
+    shadow_proxies: Query<
+        &bevy::camera::visibility::RenderLayers,
+        (With<Mesh3d>, Without<bevy::light::NotShadowCaster>),
+    >,
 ) {
     if !session.ready {
         return;
@@ -151,7 +173,6 @@ fn advance(
                     foliage[0] += 1;
                 }
                 "undergrowth" | "canopy" | "trunk" => {
-                    assert!(no_shadow.is_none());
                     let index = match name.0.as_str() {
                         "undergrowth" => 1,
                         "canopy" => 2,
@@ -165,11 +186,21 @@ fn advance(
                 _ => {}
             }
         }
+        let tree_shadow_chunks = shadow_proxies
+            .iter()
+            .filter(|layers| {
+                **layers
+                    == bevy::camera::visibility::RenderLayers::layer(
+                        crate::assets::TRACK_SHADOW_LAYER,
+                    )
+            })
+            .count();
         info!(
-            "SPA_LANDSCAPE cascades={:?} batches={foliage:?}",
+            "SPA_LANDSCAPE cascades={:?} batches={foliage:?} tree_shadow_chunks={tree_shadow_chunks}",
             cascades.bounds
         );
         assert!(foliage.into_iter().all(|count| count > 0));
+        assert!(tree_shadow_chunks > 0);
     }
     assert!(probe.frame < 3000, "map probe stalled");
     session.paused = true;
@@ -214,6 +245,9 @@ fn advance(
         return;
     }
     if probe.recovered {
+        let range_mm = probe.travel_max - probe.travel_min;
+        info!("Suspension travel range in mm: {range_mm:?}");
+        assert!(range_mm.min_element() > 1., "stationary suspension pickup");
         assert_eq!(probe.complete.load(Ordering::SeqCst), 7);
         exit.write(AppExit::Success);
         return;

@@ -449,15 +449,12 @@ pub fn gen26_hybrid() -> crate::hybrid::HybridSpec {
     crate::hybrid::HybridSpec {
         mguk_power: 350_000.0,
         corner_power: 250_000.0,
-        taper_start: 290.0 / 3.6,
-        taper_end: 355.0 / 3.6,
-        overtake_taper_start: 337.0 / 3.6,
         capacity: 4.0e6,
-        lap_harvest: 7.0e6,
+        lap_harvest: 8.5e6,
         regen_power: 350_000.0,
         coast_power: 250_000.0,
         clip_power: 250_000.0,
-        overtake_energy: 0.5e6,
+        extra_recovery: 0.5e6,
         reserve: 0.35,
         full_deploy: 0.75,
     }

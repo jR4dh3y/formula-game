@@ -20,7 +20,9 @@ mod pose;
 mod preferences;
 mod race_loop;
 mod road;
+mod scenery;
 mod script;
+mod shaders;
 mod sky;
 mod teams;
 #[cfg(test)]
@@ -239,8 +241,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
     if let Some(script) = script::Script::from_env().filter(|_| capture_run) {
         app.insert_resource(script);
     }
-    app.add_plugins(plugins)
-        .add_audio_source::<audio::Soundscape>()
+    app.add_plugins(plugins);
+    shaders::install(&mut app);
+    app.add_audio_source::<audio::Soundscape>()
         .add_plugins(EguiPlugin::default())
         // The wheel LCD has its own egui context; the game camera is marked
         // primary explicitly so the two never trade places.
@@ -249,9 +252,12 @@ fn build_app(mut options: Options) -> Result<App, String> {
             ..default()
         })
         .add_plugins(effects::EffectsPlugin)
+        .add_plugins(trackside::TracksidePlugin)
+        .add_plugins(scenery::SceneryPlugin)
         .add_plugins(mirrors::MirrorPlugin)
         .add_systems(Startup, road::setup)
         .add_plugins(graphics::StaticSkyLighting)
+        .add_plugins(menu::TrackPreview)
         .add_plugins(wheel_dash::WheelDashPlugin)
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
         .add_systems(Startup, |mut session: ResMut<Session>| {
@@ -344,15 +350,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
                 .after(bevy::asset::AssetEventSystems),
         )
         .add_systems(Last, capture);
-    textures::register_normal_scales(&mut app);
-    assets::watch_gpu_uploads(&mut app);
-    if !(cfg!(test) || capture_run) {
-        // A scene's meshes and textures reach the GPU over a few frames rather
-        // than stalling one. Capture runs count frames and need them at once.
-        app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
-            8 << 20,
-        ));
-    }
+    textures::register_texture_hints(&mut app);
+    // Stage imports in meshes::prepare and textures::prepare. A second global
+    // upload cap can leave the track and cars undrawn in interactive races.
     if profile {
         // F1_PROFILE=1 logs per-pass CPU/GPU render timings every few seconds.
         app.add_plugins((

@@ -67,6 +67,7 @@ fn drs_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, lamp: Opti
 pub(super) struct EnergyLamp {
     /// Battery charge, 0..1.
     pub charge: f32,
+    flow: Option<&'static str>,
     pub mode: racecraft_sim::hybrid::DeployMode,
     /// Wing elements in straight mode, 0..1.
     pub straight_mode: f32,
@@ -78,12 +79,38 @@ impl EnergyLamp {
         let hybrid = car.spec.hybrid.as_ref()?;
         Some(Self {
             charge: car.battery.charge(hybrid) as f32,
-            mode: car.battery.deployment(),
+            mode: car.battery.mode,
+            flow: if car.battery.power < 0.
+                && car.battery.mode != racecraft_sim::hybrid::DeployMode::Harvest
+            {
+                Some(if car.battery.clipping {
+                    "CLIP"
+                } else {
+                    "REGEN"
+                })
+            } else if session.guidance.activity.input.brake > 0. {
+                if car.battery.energy >= hybrid.capacity {
+                    Some("FULL")
+                } else if car.battery.lap_harvest >= car.battery.recovery_limit(hybrid) {
+                    Some("LIMIT")
+                } else {
+                    None
+                }
+            } else if car.battery.overtake_ready(car.drs.available)
+                && car.battery.mode == racecraft_sim::hybrid::DeployMode::Normal
+            {
+                Some("READY")
+            } else {
+                None
+            },
             straight_mode: car.active_aero.position as f32,
         })
     }
 
     fn label(self) -> &'static str {
+        if let Some(flow) = self.flow {
+            return flow;
+        }
         use racecraft_sim::hybrid::DeployMode;
         match self.mode {
             DeployMode::Normal => "NORMAL",
@@ -94,6 +121,9 @@ impl EnergyLamp {
     }
 
     fn color(self) -> Color {
+        if let Some(flow) = self.flow {
+            return if flow == "LIMIT" { AMBER } else { GREEN };
+        }
         use racecraft_sim::hybrid::DeployMode;
         match self.mode {
             DeployMode::Normal => STRAIGHT_CYAN,
@@ -327,6 +357,7 @@ fn energy_dial(hud: &Hud, style: &HudStyle, lamp: EnergyLamp, c: (f32, f32), s: 
         colors.ink,
         lamp.label(),
     );
+    hud.glass(c, 79. * s);
 }
 
 /// Compact mode and charge readout on the actual steering wheel.
@@ -338,7 +369,7 @@ pub(super) fn power_lamp(
     session: &Session,
 ) {
     let Some(lamp) = EnergyLamp::of(session) else {
-        return drs_lamp(hud, style, rect, text, DrsLamp::of(session));
+        return aero_lamp(hud, style, session, rect, text);
     };
     let pct = format!("{:.0}%", lamp.charge * 100.);
     let size = text.min(rect.width() * 0.127);
@@ -361,8 +392,9 @@ pub(super) fn power_lamp(
 }
 
 fn aero_lamp(hud: &Hud, style: &HudStyle, session: &Session, area: egui::Rect, size: f32) {
-    if let Some(lamp) = EnergyLamp::of(session) {
-        let (label, ink) = if lamp.straight_mode > 0.5 {
+    let car = &session.race.entrants[session.player].car;
+    if car.spec.aero.active.is_some() {
+        let (label, ink) = if car.active_aero.position > 0.5 {
             ("AERO  STRAIGHT", STRAIGHT_CYAN)
         } else {
             ("AERO  CORNER", DIM)
@@ -414,12 +446,8 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         (px + 7. * scale, py + dash_h - 7. * scale),
         (px + dash_w - 7. * scale, py + dash_h - 7. * scale),
     ] {
-        hud.disc(
-            (x, y),
-            3.5 * scale,
-            Color::from_gray(97),
-            Color::from_gray(25),
-        );
+        hud.circle((x, y), 3.6 * scale, Color::from_gray(74));
+        hud.rim((x, y), 3.6 * scale, 2. * scale);
         hud.line(
             (x - 1.5 * scale, y),
             (x + 1.5 * scale, y),
@@ -471,7 +499,16 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
                 inner_x + led_h * 0.5 + light as f32 * led_pitch,
                 led_y + led_h * 0.5,
             );
+            if lit || flash {
+                hud.disc(
+                    centre,
+                    19. * scale,
+                    color.gamma_multiply(0.6),
+                    Color::TRANSPARENT,
+                );
+            }
             hud.circle(centre, 12.0 * scale, Color::BLACK);
+            hud.rim(centre, 12.5 * scale, 2. * scale);
             hud.disc(centre, 10.5 * scale, color, color.gamma_multiply(0.35));
             // Lens highlight.
             hud.circle(
@@ -766,19 +803,13 @@ fn bezel(hud: &Hud, c: (f32, f32), r: f32, scale: f32) {
         r + 2. * scale,
         Color::from_black_alpha(90),
     );
-    hud.disc(c, r, Color::from_gray(134), Color::from_gray(28));
-    hud.disc(
-        c,
-        r - 2. * scale,
-        Color::from_gray(42),
-        Color::from_gray(104),
-    );
-    hud.circle(c, r - 4. * scale, Color::from_rgb(5, 6, 7));
+    hud.circle(c, r, Color::from_rgb(4, 5, 6));
+    hud.rim(c, r, 6.5 * scale);
     hud.disc(
         c,
         r - 7. * scale,
-        Color::from_rgb(31, 33, 34),
-        Color::from_rgb(13, 15, 16),
+        Color::from_rgb(38, 39, 40),
+        Color::from_rgb(8, 10, 11),
     );
 }
 
@@ -888,18 +919,35 @@ impl Dial {
             polar(self.center, self.radius * length, theta),
             polar(self.center, 2. * scale, theta - 90.),
         ];
+        let pts = points.map(|(x, y)| egui::pos2(x, y));
+        let offset = egui::vec2(1.5, 3.) * scale;
         hud.painter.add(egui::Shape::convex_polygon(
-            points.into_iter().map(|p| egui::pos2(p.0, p.1)).collect(),
+            pts.map(|p| p + offset).to_vec(),
+            Color::from_black_alpha(155),
+            egui::Stroke::NONE,
+        ));
+        hud.painter.add(egui::Shape::convex_polygon(
+            pts.to_vec(),
             color,
             egui::Stroke::NONE,
         ));
+        hud.painter.add(egui::Shape::convex_polygon(
+            vec![pts[0], pts[1], pts[2]],
+            Color::from_white_alpha(91),
+            egui::Stroke::NONE,
+        ));
+        hud.circle(
+            (self.center.0 + offset.x, self.center.1 + offset.y),
+            8. * scale,
+            Color::from_black_alpha(144),
+        );
         hud.disc(
             self.center,
-            6. * scale,
-            Color::from_gray(111),
-            Color::from_gray(21),
+            8. * scale,
+            Color::from_gray(64),
+            Color::from_gray(16),
         );
-        hud.circle(self.center, 2. * scale, Color::from_gray(12));
+        hud.rim(self.center, 8. * scale, 3.5 * scale);
     }
 }
 
@@ -1117,6 +1165,7 @@ fn gauges(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         );
     }
 
+    hud.glass(c, r - 7. * scale);
     if let Some(refusal) = car.powertrain.last_refusal {
         let text = match refusal {
             ShiftRefusal::OverRev => "OVER-REV",
@@ -1552,6 +1601,7 @@ fn tyre_dials(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
             egui::Stroke::new(1.5 * scale, Color::from_rgb(8, 9, 10)),
         ));
     }
+    hud.glass(c, r - 7. * scale);
 }
 
 /// Use the dashboard's real battery geometry and map colours on the ERS page.
@@ -1570,6 +1620,7 @@ pub(crate) fn energy_example(
             Harvest => 0.48,
         },
         mode,
+        flow: None,
         straight_mode: 0.,
     };
     let style = HudStyle {
@@ -1598,8 +1649,7 @@ pub(crate) fn energy_example(
             };
             energy_lcd(&hud, &style, lamp, (r.left(), r.top()), s);
             ui.horizontal_wrapped(|ui| {
-                ui.strong(key);
-                ui.colored_label(super::DIM, hint);
+                ui.strong(key).on_hover_text(hint);
             });
         },
     );
@@ -1619,18 +1669,18 @@ mod tests {
         car.spec = std::sync::Arc::new(racecraft_sim::CarSpec::gen26(car.spec.wheels, 5.45, 1.92));
         let spec = car.spec.hybrid.as_ref().unwrap();
         car.battery.energy = spec.capacity * 0.7;
-        car.battery.bonus = spec.overtake_energy * 0.4;
         car.battery.power = spec.mguk_power;
         car.battery.mode = DeployMode::Normal;
         let normal = EnergyLamp::of(&session).unwrap();
         session.race.entrants[player].car.drs.available = true;
-        assert_eq!(EnergyLamp::of(&session), Some(normal));
+        assert_eq!(normal.label(), "NORMAL");
+        assert_eq!(EnergyLamp::of(&session).unwrap().label(), "READY");
         session.race.entrants[player].car.battery.mode = DeployMode::Overtake;
         let lamp = EnergyLamp::of(&session).unwrap();
         assert_eq!((lamp.charge, lamp.mode), (0.7, DeployMode::Overtake));
-        session.race.entrants[player].car.battery.bonus = 0.;
+        session.race.entrants[player].car.battery.power = -350_000.;
         let spent = EnergyLamp::of(&session).unwrap();
-        assert_eq!((spent.charge, spent.mode), (0.7, DeployMode::Normal));
+        assert_eq!((spent.charge, spent.label()), (0.7, "REGEN"));
     }
 
     #[test]
