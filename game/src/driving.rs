@@ -486,6 +486,53 @@ mod tests {
         session
     }
 
+    #[test]
+    fn close_range_braking_respects_lane_clearance_and_manual_override() {
+        let mut session = stadium();
+        let mut guide = Guidance::new(&session.race, 0);
+        let track = session.race.track.clone();
+        let car = &mut session.race.entrants[0].car;
+        let lateral = track.racing_line.lateral_at(200.);
+        *car = Car::new(
+            car.spec.clone(),
+            car.setup,
+            car.assists,
+            &track,
+            track.frame_at(200.).point_at(lateral),
+            0.,
+        );
+        car.assists.steering = 1.;
+        car.powertrain.gear = 5;
+        car.velocity = car.forward() * 40.;
+        let gap = car.spec.length + 1.;
+        let mut brake = |offset: f64, steer| {
+            let ahead = track.frame_at(200. + gap).point_at(lateral + offset);
+            let rival = Rival {
+                gap,
+                lateral: lateral + offset,
+                speed: 40.,
+                position: glam::DVec2::new(ahead.x, ahead.z),
+            };
+            guide
+                .apply(
+                    car,
+                    &track,
+                    &[rival],
+                    CarInput {
+                        steer,
+                        throttle: 1.,
+                        ..Default::default()
+                    },
+                    1.,
+                    1. / 360.,
+                )
+                .brake
+        };
+        assert!(brake(0., 0.) > 0.);
+        assert_eq!(brake(3., 0.), 0.);
+        assert_eq!(brake(0., 1.), 0.);
+    }
+
     /// Sweep of tow gaps and closing speeds on a straight: a car ahead is
     /// never braked for unless contact is imminent, so full throttle (and
     /// with it DRS) survives the run up to a pass.

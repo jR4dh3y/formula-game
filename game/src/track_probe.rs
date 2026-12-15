@@ -95,11 +95,14 @@ fn rendered_track_lap() {
             contacts: 0,
             jumps: 0,
             max_height_step: 0.,
+            travel_min: Vec4::splat(f32::INFINITY),
+            travel_max: Vec4::splat(f32::NEG_INFINITY),
         })
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             Duration::from_secs_f64(1. / 60.),
         ))
         .add_systems(PreUpdate, advance.after(controls::update))
+        .add_systems(Update, measure_travel.after(assets::sync_cars))
         .add_systems(Update, snap_camera.before(camera::update))
         .add_systems(Update, spectator_camera.after(camera::update));
     assert!(app.run().is_success());
@@ -120,6 +123,21 @@ struct Probe {
     contacts: usize,
     jumps: usize,
     max_height_step: f64,
+    travel_min: Vec4,
+    travel_max: Vec4,
+}
+
+fn measure_travel(
+    mut probe: ResMut<Probe>,
+    suspension: Query<&bevy::mesh::morph::MorphWeights, With<assets::Suspension>>,
+) {
+    if probe.frame > 1 {
+        let weights = suspension.single().expect("GEN26 suspension mesh");
+        assert_eq!(weights.weights().len(), 4);
+        let travel = Vec4::from_slice(weights.weights()) * 100.;
+        probe.travel_min = probe.travel_min.min(travel);
+        probe.travel_max = probe.travel_max.max(travel);
+    }
 }
 
 fn advance(
@@ -227,6 +245,9 @@ fn advance(
         return;
     }
     if probe.recovered {
+        let range_mm = probe.travel_max - probe.travel_min;
+        info!("Suspension travel range in mm: {range_mm:?}");
+        assert!(range_mm.min_element() > 1., "stationary suspension pickup");
         assert_eq!(probe.complete.load(Ordering::SeqCst), 7);
         exit.write(AppExit::Success);
         return;

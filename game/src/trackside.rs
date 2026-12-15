@@ -49,18 +49,21 @@ impl Plugin for TracksidePlugin {
     }
 }
 
-/// Each near row and its coarse counterpart share the exact same origin.
-/// Screen-door fades on the subpixel limbs expose different background
-/// pixels as the camera travels. Switch a whole ten-seat row at a time.
+/// Near and distant rows share a pivot and complementary dither masks.
 pub(crate) fn crowd_range(material: &str) -> Option<bevy::camera::visibility::VisibilityRange> {
     use bevy::camera::visibility::VisibilityRange;
-    const ROW_SWITCH: f32 = 98.;
-    match material {
-        "fans_seat" | "fans_static" => Some(VisibilityRange::abrupt(0., ROW_SWITCH)),
-        "fans_far" => Some(VisibilityRange::abrupt(ROW_SWITCH, 440.)),
-        "race_crowd" | "fans_bank" => Some(VisibilityRange::abrupt(0., 210.)),
-        _ => None,
-    }
+    let transition = 85.0..111.0;
+    let (start_margin, end_margin) = match material {
+        "fans_seat" | "fans_static" => (0.0..0.0, transition),
+        "fans_far" => (transition, 380.0..440.0),
+        "race_crowd" | "fans_bank" => (0.0..0.0, 165.0..210.0),
+        _ => return None,
+    };
+    Some(VisibilityRange {
+        start_margin,
+        end_margin,
+        use_aabb: false,
+    })
 }
 
 #[derive(Component, Default)]
@@ -168,15 +171,23 @@ pub fn update(
             }
         }
     }
-    if session.paused {
-        return;
-    }
-    let dt = time.delta_secs();
+    let dt = if session.paused {
+        0.
+    } else {
+        time.delta_secs()
+    };
     for mut scene in &mut scenes {
         let prev = scene.elapsed;
         scene.elapsed += dt;
         let elapsed = scene.elapsed;
         for handle in scene.materials.values() {
+            if session.paused
+                && trackside_materials
+                    .get(handle)
+                    .is_some_and(|m| m.extension.params.y == elapsed)
+            {
+                continue;
+            }
             if let Some(mut mat) = trackside_materials.get_mut(handle) {
                 mat.extension.params.x = elapsed;
                 mat.extension.params.y = prev;
@@ -189,17 +200,15 @@ pub fn update(
 mod tests {
     use super::*;
     #[test]
-    fn exactly_one_row_at_every_seating_distance() {
+    fn seating_rows_share_a_transition_without_gaps() {
         let far = crowd_range("fans_far").unwrap();
         for material in ["fans_seat", "fans_static"] {
             let near = crowd_range(material).unwrap();
-            assert!(near.is_abrupt() && far.is_abrupt() && !near.use_aabb && !far.use_aabb);
+            assert!(!near.is_abrupt() && !far.is_abrupt() && !near.use_aabb && !far.use_aabb);
+            assert_eq!(near.end_margin, far.start_margin);
             for i in 0..4400 {
                 let distance = i as f32 / 10.;
-                assert_ne!(
-                    near.is_visible_at_all(distance),
-                    far.is_visible_at_all(distance)
-                );
+                assert!(near.is_visible_at_all(distance) || far.is_visible_at_all(distance));
             }
         }
     }
