@@ -16,7 +16,7 @@ Constraints: Bevy owns rendering in `game/`; no changes to simulation rules or
 | Shadows | no texture change | Shadow proxies use unchanged geometry and opaque silhouettes | No material override needed |
 | Other teams and legacy RB6 | yes | Missing files retain neutral paint; overrides restricted to GEN22 | Team isolation check passes |
 | Restart and reverse selection | yes | Scene recreation reads new session identities; shared source materials stay unpainted | Instance isolation check passes; menu reversal not exercised |
-| Multiplayer/network | no | Current checkout contains no online client; identities stay in presentation code | Not changed |
+| Multiplayer/network | yes | The online client uses the shared roster for driver identities. | Presentation only |
 | Linux/Windows packages | yes | Builders copy installed livery directories | Source updated; packages not built |
 | Documentation | yes | README describes exported filenames, driver overrides and LOD fallback | Updated |
 

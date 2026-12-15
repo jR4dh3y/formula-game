@@ -1,7 +1,7 @@
 # Single-file Windows build
 
 Double-click `F1-Racecraft-2.0.0-windows-x86_64.exe`. It includes the game,
-Spa-Francorchamps, RB6/GEN22, team liveries, fonts, procedural audio and dependency notices.
+Spa-Francorchamps, GEN26, team liveries, fonts, procedural audio and dependency notices.
 No installer, Rust, Python, network connection or separate assets folder is
 needed to play. Requires 64-bit Windows 10/11 and a Vulkan-capable GPU with
 its current driver. This is an unsigned community build.
@@ -10,7 +10,7 @@ The native launcher decompresses the bundled game into a unique folder under
 `%TEMP%`, starts the game, waits for it and any menu-launched benchmark to
 exit, and removes that folder. Closing the game during a benchmark lets
 that benchmark finish before cleanup.
-Keep at least 500 MB of temporary space free. Extraction takes a few seconds
+Keep at least 1.5 GB of temporary space free. Extraction takes a few seconds
 at each launch. A forced termination or power failure can leave the temporary
 folder behind; normal exit removes it. Preferences and per-launch logs stay
 in `%LOCALAPPDATA%\f1-racecraft`; benchmark output stays there as well.

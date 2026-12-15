@@ -68,11 +68,24 @@ impl Guidance {
                 // is imminent. The AI's cautious following distance feathered
                 // the pedal in the tow, cutting full power and closing DRS
                 // just as the driver pulled out to pass.
-                let assist_brake = if imminent_contact(car, rivals) {
+                let mut assist_brake = if imminent_contact(car, rivals) {
                     reference.brake
                 } else {
                     self.driver.corner_brake()
                 };
+                // At very short range a rival can swing back across our
+                // nose before the steering finishes changing lanes. Match its
+                // speed until there is a full car width plus margin.
+                const BUFFER: f64 = 2.4;
+                for rival in rivals {
+                    let room = rival.gap - car.spec.length;
+                    let separation = (car.track_position.lateral - rival.lateral).abs();
+                    if room > 0. && room < BUFFER && separation < car.spec.width + 0.65 {
+                        let closing = car.speed() - rival.speed;
+                        let demand = ((closing + BUFFER - room) * 0.18).clamp(0., 1.);
+                        assist_brake = assist_brake.max(strength * demand);
+                    }
+                }
                 input.brake = raw.brake.max(assist_brake * braking);
                 // Corner assistance owns braking, not the accelerator. The AI's
                 // coasting and traction trims otherwise hold back a held pedal.
@@ -174,6 +187,107 @@ pub fn racing_line(session: bevy::prelude::Res<crate::Session>, mut gizmos: bevy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires converted Spa and GEN26 Ferrari"]
+    fn guided_ferrari_pulls_out_of_a_train_at_blanchimont() {
+        let root = std::env::var("F1_TEST_ASSETS").expect("F1_TEST_ASSETS");
+        let options = crate::options::Options::parse(
+            [
+                "--assets",
+                &root,
+                "--track",
+                "spa",
+                "--car",
+                "gen26",
+                "--team",
+                "ferrari",
+                "--opponents",
+                "0",
+                "--grid",
+                "1",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let mut race = crate::assets::load_race(&options).unwrap();
+        let start = 5970.;
+        let track = &race.track;
+        let frame = track.frame_at(start);
+        let car = &mut race.entrants[0].car;
+        *car = Car::new(
+            car.spec.clone(),
+            car.setup,
+            car.assists,
+            track,
+            frame.point_at(track.racing_line.lateral_at(start)),
+            frame.tangent.x.atan2(frame.tangent.y),
+        );
+        car.assists.steering = 1.;
+        car.assists.auto_drs = true;
+        car.velocity = car.forward() * (280. / 3.6);
+        car.powertrain.gear = 8;
+        car.drs.available = true;
+        let mut guide = Guidance::new(&race, 0);
+        let car = &mut race.entrants[0].car;
+        let dt = 1. / 360.;
+        // Two cars follow the line at 266 km/h and brake for the chicane.
+        // The human input is a held accelerator, with no steering command.
+        let mut deployed = false;
+        for tick in 0..2520 {
+            let s = car.track_position.s;
+            let rivals = [11., 26.].map(|distance| {
+                let total = start + distance + tick as f64 * dt * 74.;
+                let braking = ((total - 6450.) / 74.).max(0.);
+                let at = total - 15. * braking * braking;
+                let lateral = track.racing_line.lateral_at(at);
+                let point = track.frame_at(at).point_at(lateral);
+                Rival {
+                    gap: at - s,
+                    lateral,
+                    speed: 74. - 30. * braking,
+                    position: glam::DVec2::new(point.x, point.z),
+                }
+            });
+            let input = guide.apply(
+                car,
+                track,
+                &rivals,
+                CarInput {
+                    throttle: 1.,
+                    ..Default::default()
+                },
+                1.,
+                dt,
+            );
+            deployed |= car.battery.mode == racecraft_sim::hybrid::DeployMode::Overtake
+                && car.battery.power > 0.;
+            assert!(
+                car.track_position.lateral.abs() + car.spec.width * 0.5
+                    <= track.frame_at(s).half_width,
+                "left track at {s}"
+            );
+            for r in rivals {
+                if r.gap.abs() < car.spec.length {
+                    assert!(
+                        (car.track_position.lateral - r.lateral).abs() > car.spec.width,
+                        "overlap at {s}"
+                    );
+                }
+            }
+            if rivals[0].gap < -car.spec.length {
+                assert!(deployed);
+                println!(
+                    "Cleared the first rival at {s:.1} m after {:.2} s",
+                    tick as f64 * dt
+                );
+                return;
+            }
+            car.step(&input, track, dt);
+        }
+        panic!("stayed behind the slower car");
+    }
 
     #[test]
     #[ignore = "requires converted game assets"]
@@ -370,6 +484,53 @@ mod tests {
         };
         session.race = Race::new(track, vec![config], 1, 5);
         session
+    }
+
+    #[test]
+    fn close_range_braking_respects_lane_clearance_and_manual_override() {
+        let mut session = stadium();
+        let mut guide = Guidance::new(&session.race, 0);
+        let track = session.race.track.clone();
+        let car = &mut session.race.entrants[0].car;
+        let lateral = track.racing_line.lateral_at(200.);
+        *car = Car::new(
+            car.spec.clone(),
+            car.setup,
+            car.assists,
+            &track,
+            track.frame_at(200.).point_at(lateral),
+            0.,
+        );
+        car.assists.steering = 1.;
+        car.powertrain.gear = 5;
+        car.velocity = car.forward() * 40.;
+        let gap = car.spec.length + 1.;
+        let mut brake = |offset: f64, steer| {
+            let ahead = track.frame_at(200. + gap).point_at(lateral + offset);
+            let rival = Rival {
+                gap,
+                lateral: lateral + offset,
+                speed: 40.,
+                position: glam::DVec2::new(ahead.x, ahead.z),
+            };
+            guide
+                .apply(
+                    car,
+                    &track,
+                    &[rival],
+                    CarInput {
+                        steer,
+                        throttle: 1.,
+                        ..Default::default()
+                    },
+                    1.,
+                    1. / 360.,
+                )
+                .brake
+        };
+        assert!(brake(0., 0.) > 0.);
+        assert_eq!(brake(3., 0.), 0.);
+        assert_eq!(brake(0., 1.), 0.);
     }
 
     /// Sweep of tow gaps and closing speeds on a straight: a car ahead is

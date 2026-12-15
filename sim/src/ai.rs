@@ -388,6 +388,19 @@ impl AiDriver {
         self.style = style;
     }
 
+    fn roll_mistake(&mut self, corner: CornerPlan) {
+        // An occasional late-braking error, decided once per corner.
+        if self.mistake_corner != Some(corner.apex_s) {
+            self.mistake_corner = Some(corner.apex_s);
+            let chance = (1.0 - self.profile.consistency) * 0.6;
+            self.mistake = if self.rng.next_f64() < chance {
+                4.0 + self.rng.next_f64() * 10.0
+            } else {
+                0.0
+            };
+        }
+    }
+
     fn drive_f1ce(&mut self, car: &Car, track: &Track, rivals: &[Rival], dt: f64) -> CarInput {
         self.on_grid = false;
         self.plan_timer -= dt;
@@ -412,6 +425,14 @@ impl AiDriver {
             .take()
             .unwrap_or_else(|| f1ce::State::new(self.profile));
         let s = car.track_position.s;
+        let corner = self.next_corner(track, s);
+        let mut late = 0.;
+        if let Some(turn) = corner {
+            self.roll_mistake(turn);
+            if !in_pack(car, rivals) && track.delta(s, turn.brake_s).abs() < 90. {
+                late = self.mistake;
+            }
+        }
         let lane_limit = |deviation: f64| {
             self.off_line_limit(car, track, &track.racing_line, false, s, deviation)
         };
@@ -422,6 +443,7 @@ impl AiDriver {
             f1ce::Plan {
                 speed: &self.speed_profile,
                 lane_limit: &lane_limit,
+                late,
             },
             car,
             track,
@@ -431,20 +453,7 @@ impl AiDriver {
         self.rng = rng;
         self.f1ce = Some(state);
         self.corner_brake = output.corner_brake;
-        let corner = self.next_corner(track, car.track_position.s);
-        CarInput {
-            drs: match &car.spec.hybrid {
-                None => true,
-                Some(hybrid) => {
-                    use crate::hybrid::DeployMode;
-                    let mode = car.battery.mode;
-                    mode != DeployMode::Overtake
-                        && self.wants_boost(car, hybrid, rivals, corner, track)
-                            != (mode == DeployMode::Boost)
-                }
-            },
-            ..output.input
-        }
+        self.energy_input(car, track, rivals, corner, output.input)
     }
 
     pub fn drive(&mut self, car: &Car, track: &Track, rivals: &[Rival], dt: f64) -> CarInput {
@@ -917,28 +926,53 @@ impl AiDriver {
         let throttle =
             throttle * (1.0 - rear_sliding * 0.6) * (1.0 - steer.abs() * 0.35 * traction_limited);
 
-        CarInput {
-            steer,
-            throttle,
-            brake,
-            shift_up: false,
-            shift_down: false,
-            // The race only lets the flap open where DRS is earned. A 2026
-            // car's button toggles boost instead, so press only to change it.
-            drs: match &car.spec.hybrid {
-                None => true,
-                Some(hybrid) => {
-                    use crate::hybrid::DeployMode;
-                    let mode = car.battery.mode;
-                    mode != DeployMode::Overtake
-                        && self.wants_boost(car, hybrid, rivals, corner, track)
-                            != (mode == DeployMode::Boost)
-                }
+        self.energy_input(
+            car,
+            track,
+            rivals,
+            corner,
+            CarInput {
+                steer,
+                throttle,
+                brake,
+                ..Default::default()
             },
-            // Normal deployment already recovers the AI's battery within a lap.
-            harvest: false,
-            handbrake: false,
-        }
+        )
+    }
+
+    /// Both AI styles use the same driver switches as the player.
+    fn energy_input(
+        &self,
+        car: &Car,
+        track: &Track,
+        rivals: &[Rival],
+        corner: Option<CornerPlan>,
+        mut input: CarInput,
+    ) -> CarInput {
+        use crate::hybrid::DeployMode;
+        let Some(spec) = &car.spec.hybrid else {
+            input.drs = car.spec.aero.has_drs();
+            return input;
+        };
+        let battery = car.battery;
+        let boost = self.wants_boost(car, spec, rivals, corner, track) && input.brake == 0.;
+        let harvesting = battery.mode == DeployMode::Harvest;
+        let threshold = 0.46 - 0.18 * self.profile.aggression;
+        let save = !boost
+            && !car.drs.available
+            && input.throttle >= 0.99
+            && car.speed() > 55.
+            && battery.lap_harvest < battery.recovery_limit(spec)
+            && battery.charge(spec) < threshold + if harvesting { 0.10 } else { 0. }
+            && !rivals.iter().any(|r| r.gap.abs() < 35.);
+        // Release the momentary switch before a second toggle, even if the
+        // driver changes strategy on the very next tick.
+        input.harvest = save != harvesting && !battery.harvest_held();
+        input.drs = !harvesting
+            && !save
+            && !battery.overtake_ready(car.drs.available)
+            && boost != (battery.mode == DeployMode::Boost);
+        input
     }
 
     /// Spend the battery at full power to make or stop a pass on a straight,
@@ -955,7 +989,9 @@ impl AiDriver {
         let to_brake = corner.map_or(f64::INFINITY, |corner| {
             track.delta(s, corner.brake_s).rem_euclid(track.length)
         });
-        if to_brake < 60.0 + car.speed() * 0.5 || car.battery.charge(hybrid) < BOOST_RESERVE {
+        if to_brake < 60.0 + car.speed() * 0.5
+            || car.battery.charge(hybrid) < 0.47 - self.profile.aggression * 0.30
+        {
             return false;
         }
         let attacking = matches!(self.intent, Intent::Attack { .. })
@@ -1204,16 +1240,7 @@ impl AiDriver {
             return;
         }
 
-        // An occasional late-braking error, decided once per corner.
-        if self.mistake_corner != Some(corner.apex_s) {
-            self.mistake_corner = Some(corner.apex_s);
-            let chance = (1.0 - self.profile.consistency) * 0.6;
-            self.mistake = if self.rng.next_f64() < chance {
-                4.0 + self.rng.next_f64() * 10.0
-            } else {
-                0.0
-            };
-        }
+        self.roll_mistake(corner);
 
         let ahead = rivals
             .iter()
@@ -1422,17 +1449,13 @@ impl Rival {
 
 fn deploying(car: &Car) -> bool {
     use crate::hybrid::DeployMode;
-    matches!(car.battery.mode, DeployMode::Boost | DeployMode::Overtake)
-        && (car.battery.bonus > 0. || car.battery.energy > 0.)
+    matches!(car.battery.mode, DeployMode::Boost | DeployMode::Overtake) && car.battery.energy > 0.
 }
 
 fn pull_out_gap(car: &Car, closing: f64) -> f64 {
     let transition = (car.spec.width + 0.7) / LANE_CHANGE_RATE + 0.7;
     (car.spec.length + 2. + closing * transition).clamp(car.spec.length * 3., HELD_UP_RANGE)
 }
-
-/// Battery share the AI keeps back rather than boost with.
-const BOOST_RESERVE: f64 = 0.35;
 
 /// Throttle and brake for a speed error (target minus current), m/s.
 fn pedals(error: f64) -> (f64, f64) {
@@ -1654,6 +1677,79 @@ mod tests {
             7,
         );
         (driver, car)
+    }
+
+    #[test]
+    fn braking_errors_are_seeded_once_per_corner() {
+        let track = oval_track();
+        let (mut driver, _) = driver_and_car(&track);
+        let mut turn = driver.corners[0];
+        driver.profile.consistency = 0.8;
+        let mut mistakes = 0;
+        for _ in 0..100 {
+            turn.apex_s += 1.;
+            driver.roll_mistake(turn);
+            let late = driver.mistake;
+            driver.roll_mistake(turn);
+            assert_eq!(late, driver.mistake);
+            mistakes += usize::from(late > 0.);
+        }
+        assert!((1..100).contains(&mistakes));
+    }
+
+    #[test]
+    fn immediate_change_of_strategy_releases_then_exits_harvest() {
+        let track = oval_track();
+        let (driver, mut car) = driver_and_car(&track);
+        car.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        car.velocity = car.forward() * 70.;
+        car.battery.energy = 0.6e6;
+        for (throttle, pressed) in [(1., true), (0., false), (0., true)] {
+            let input = driver.energy_input(
+                &car,
+                &track,
+                &[],
+                None,
+                CarInput {
+                    throttle,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(input.harvest, pressed);
+            car.battery.update(
+                car.spec.hybrid.as_ref().unwrap(),
+                &crate::hybrid::BatteryTick {
+                    button: input.drs,
+                    harvest_button: input.harvest,
+                    overtake_available: false,
+                    auto_overtake: false,
+                    throttle,
+                    brake: 0.,
+                    speed: 70.,
+                    reduced_power: false,
+                    drive_power: 390_000.,
+                    dt: 1. / 360.,
+                },
+            );
+        }
+        assert_eq!(car.battery.mode, crate::hybrid::DeployMode::Normal);
+    }
+
+    #[test]
+    fn different_drivers_choose_different_energy_strategies_at_equal_charge() {
+        let track = oval_track();
+        let (mut driver, mut car) = driver_and_car(&track);
+        car.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        car.velocity = car.forward() * 70.;
+        car.battery.energy = 1.4e6;
+        let input = CarInput {
+            throttle: 1.,
+            ..Default::default()
+        };
+        driver.profile.aggression = 0.25;
+        assert!(driver.energy_input(&car, &track, &[], None, input).harvest);
+        driver.profile.aggression = 0.9;
+        assert!(!driver.energy_input(&car, &track, &[], None, input).harvest);
     }
 
     #[test]

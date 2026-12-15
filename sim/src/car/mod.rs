@@ -37,9 +37,6 @@ pub struct CarInput {
     /// 2026 cars: toggles harvest (recharge) mode.
     #[serde(default)]
     pub harvest: bool,
-    /// Locks the rear wheels and declutches them, for starting a slide.
-    #[serde(default)]
-    pub handbrake: bool,
 }
 
 /// Driving aids. They help with control, never with racecraft, and are
@@ -562,13 +559,12 @@ impl Car {
                         harvest_button: input.harvest,
                         overtake_available: self.drs.available,
                         auto_overtake: self.assists.auto_drs,
-                        anywhere: self.assists.drs_anywhere,
                         throttle,
                         brake,
                         speed: forward_speed.max(0.0),
-                        straight_zone: self.active_aero.allowed,
-                        driving: drive > 0.0 && throttle > 0.0,
-                        max_brake_force: spec.max_brake_force,
+                        reduced_power: crate::hybrid::spa_metres(track, self.track_position.s)
+                            .is_some_and(|s| (2400.0..4900.0).contains(&s)),
+                        drive_power: drive.max(0.) * forward_speed.max(0.),
                         dt,
                     },
                 );
@@ -660,6 +656,7 @@ impl Car {
         let cg_z = spec.cg_z();
         let mut force = DVec2::ZERO;
         let mut yaw_moment = 0.0;
+        let mut rear_braking = 0.;
         let mut slide_power = [0.0; 2];
         let mut rolling_power = [0.0; 2];
         let mut surface_normal = DVec3::ZERO;
@@ -798,10 +795,6 @@ impl Car {
             // Longitudinal demand: drive on the rear, brakes everywhere.
             let mut brake_force = wheel_brakes[index];
             let mut drive_force = if front { 0.0 } else { drive * 0.5 };
-            let handbrake = input.handbrake && !front;
-            if handbrake {
-                drive_force = 0.0;
-            }
 
             // Partial ABS trims a locking demand to slightly under the limit, so
             // it never beats a driver who brakes right at the limit.
@@ -815,10 +808,7 @@ impl Car {
             } else {
                 1.0 + 0.5 * abs / (1.0 - abs)
             };
-            if handbrake {
-                // The handbrake bypasses ABS and locks the rear at any speed.
-                locked = wheel_long.abs() > 0.5;
-            } else if brake_force > room {
+            if brake_force > room {
                 if brake_force > room * lock_margin + 50.0 {
                     locked = wheel_long.abs() > 0.5;
                 } else {
@@ -849,6 +839,9 @@ impl Car {
             } else {
                 let brake_fx = -brake_force * (wheel_long / 0.5).clamp(-1.0, 1.0);
                 let fx = (drive_force + brake_fx).clamp(-available, available);
+                if !front {
+                    rear_braking += (-fx).min(-brake_fx).max(0.) * wheel_long.max(0.);
+                }
                 let lateral_room = (available * available - fx * fx).max(0.0).sqrt();
                 (fx, contact.lateral.clamp(-lateral_room, lateral_room), 0.0)
             };
@@ -880,6 +873,12 @@ impl Car {
                 let tread_speed = wheel_long + drive_force.signum() * slip_speed;
                 state.rotation = (state.rotation + tread_speed / wheel_spec.radius * dt)
                     .rem_euclid(std::f64::consts::TAU);
+            }
+        }
+
+        if let Some(hybrid) = &spec.hybrid {
+            if brake > 0. {
+                self.battery.regenerate(hybrid, rear_braking, dt);
             }
         }
 
@@ -996,6 +995,28 @@ mod tests {
     use super::*;
     use crate::track::oval_track;
     use spec::test_wheels;
+
+    #[test]
+    fn rear_brakes_recharge_even_with_throttle_overlap() {
+        let track = oval_track();
+        let mut car = car_on(&track);
+        car.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        car.battery.energy = 1e6;
+        car.assists.braking = 1.;
+        let pedals = CarInput {
+            throttle: 0.1,
+            brake: 0.7,
+            ..Default::default()
+        };
+        car.step(&pedals, &track, 1. / 360.);
+        assert_eq!(car.battery.energy, 1e6);
+        car.velocity = car.forward() * 60.;
+        car.powertrain.gear = 5;
+        run(&mut car, &track, pedals, 0.5);
+        assert!(car.battery.energy > 1.1e6, "{}", car.battery.energy);
+        assert!(car.battery.power < 0.);
+        assert!((car.battery.energy - 1e6 - car.battery.lap_harvest).abs() < 0.001);
+    }
 
     fn car_on(track: &Track) -> Car {
         let (position, yaw) = track.grid_slot(0);

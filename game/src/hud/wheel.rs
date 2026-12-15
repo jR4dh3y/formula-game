@@ -1,6 +1,5 @@
 //! The steering wheel's own LCD, painted into the texture on the player's
-//! cockpit wheel. It shares the HUD's segmented theme so the wheel and the
-//! screen dash read as one instrument set.
+//! cockpit wheel.
 
 use super::*;
 use racecraft_sim::car::powertrain::ShiftRefusal;
@@ -10,235 +9,138 @@ pub const SIZE: (u32, u32) = (768, 448);
 /// Height of the strip used by the slim pod on wheels without their own LCD.
 pub const COMPACT_HEIGHT: f32 = 156.;
 
-const PAD: f32 = 14.;
-const GAP: f32 = 10.;
-const CELL_H: f32 = 124.;
+const LABEL: Color = Color::from_rgb(151, 194, 218);
+const PANEL: Color = Color::from_rgb(12, 20, 29);
 
-fn cell(hud: &Hud, style: &HudStyle, x: f32, y: f32, w: f32, label: &str) {
-    well(hud, x, y, w, CELL_H, 1.);
-    hud.text_mid(
+// The target is only about 170 pixels wide from the driver's seat. Use
+// measured bold type and reserve the outer margin for the physical bezel.
+fn readout(hud: &Hud, style: &HudStyle, rect: egui::Rect, size: f32, ink: Color, text: &str) {
+    let width = hud.text_width(&style.bold, size, text);
+    let fitted = size * ((rect.width() - 10.) / width.max(1.)).min(1.);
+    let cell = Hud {
+        painter: hud.painter.with_clip_rect(rect),
+        size: hud.size,
+        finish: hud.finish,
+    };
+    cell.text_mid(
         &style.bold,
-        22.,
-        (x + 14., y + 22.),
-        Align::Left,
-        hud.finish.colors().muted,
-        label,
-    );
-}
-
-fn value(hud: &Hud, x: f32, y: f32, w: f32, height: f32, color: Color, text: &str) {
-    hud.segments(
-        height,
-        (x + w - 14., y + 44. + (66. - height) * 0.5),
-        Align::Right,
-        color,
+        fitted,
+        (rect.center().x, rect.center().y),
+        Align::Center,
+        ink,
         text,
     );
 }
 
+fn slot(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
 pub fn draw(hud: &Hud, style: &HudStyle, session: &Session) {
-    let colors = hud.finish.colors();
     let race = &session.race;
     let player = &race.entrants[session.player];
     let car = &player.car;
-    hud.fill_rect(0., 0., hud.width(), hud.height(), Color::from_rgb(4, 6, 7));
+    hud.fill_rect(0., 0., hud.width(), hud.height(), Color::from_rgb(3, 6, 10));
 
-    let side_w = 248.;
-    let left = PAD;
-    let right = hud.width() - PAD - side_w;
-    let rows = [PAD, PAD + CELL_H + GAP, PAD + (CELL_H + GAP) * 2.];
-
-    // Left column: race state.
-    cell(hud, style, left, rows[0], side_w, "DELTA");
-    let (delta, delta_color) = match session.delta.current {
-        Some(delta) => (
-            format!("{delta:+.2}"),
-            if delta <= 0. { GREEN } else { ACCENT },
-        ),
-        None => ("-.--".into(), colors.muted),
+    let field = |x, y, label: &str, value: String, color| {
+        hud.fill_round(x, y, 236., 148., 6., PANEL);
+        readout(hud, style, slot(x, y + 5., 236., 47.), 42., LABEL, label);
+        readout(hud, style, slot(x, y + 52., 236., 90.), 94., color, &value);
     };
-    value(hud, left, rows[0], side_w, 62., delta_color, &delta);
-    cell(hud, style, left, rows[1], side_w, "LAP");
+    let speed = session.telemetry.speed.value(car.speed() * 3.6);
+    field(24., 16., "KM/H", format!("{speed:.0}"), WHITE);
+    let (delta, ink) = session.delta.current.map_or(("--".into(), DIM), |d| {
+        (format!("{d:+.2}"), if d <= 0. { GREEN } else { ACCENT })
+    });
+    field(24., 173., "DELTA", delta, ink);
     let lap = (player.timing.laps_completed + 1).min(race.laps);
-    value(
-        hud,
-        left,
-        rows[1],
-        side_w,
-        62.,
-        colors.ink,
-        &format!("{lap}/{}", race.laps),
-    );
-    cell(hud, style, left, rows[2], side_w, "POS");
-    value(
-        hud,
-        left,
-        rows[2],
-        side_w,
-        62.,
-        colors.ink,
-        &format!(
+    field(508., 16., "LAP", format!("{lap}/{}", race.laps), WHITE);
+    field(
+        508.,
+        173.,
+        "POS",
+        format!(
             "{}/{}",
             race.position_of(session.player),
             race.entrants.len()
         ),
+        WHITE,
     );
 
-    // Right column: car state.
-    cell(hud, style, right, rows[0], side_w, "KM/H");
-    value(
-        hud,
-        right,
-        rows[0],
-        side_w,
-        62.,
-        colors.ink,
-        &format!("{:.0}", session.telemetry.speed.value(car.speed() * 3.6)),
-    );
-    cell(hud, style, right, rows[1], side_w, "LAP TIME");
-    value(
-        hud,
-        right,
-        rows[1],
-        side_w,
-        40.,
-        colors.ink,
-        &lap_clock(race, session.player),
-    );
-    cell(hud, style, right, rows[2], side_w, "TYRES °C");
-    for (axle, label) in [(0, "F"), (1, "R")] {
-        let tyre = car.tyres[axle];
-        let band = TyreBand::of(tyre.temperature, car.setup.compound);
-        let mid = rows[2] + 62. + axle as f32 * 38.;
-        hud.text_mid(
-            &style.bold,
-            22.,
-            (right + 14., mid),
-            Align::Left,
-            colors.muted,
-            label,
-        );
-        for side in 0..2 {
-            let wheel = &car.wheels[axle * 2 + side];
-            let x = right + 46. + side as f32 * 22.;
-            hud.fill_round(x, mid - 13., 16., 26., 3., band.color());
-            if wheel.locked || wheel.sliding > 0.3 {
-                hud.stroke_round(x, mid - 13., 16., 26., 3., 3., WHITE);
-            }
-        }
-        hud.segments(
-            30.,
-            (right + side_w - 14., mid - 15.),
-            Align::Right,
-            band.color(),
-            &format!(
-                "{:.0}",
-                session.telemetry.temperatures[axle].value(tyre.temperature)
-            ),
-        );
-    }
-
-    // Gear: the biggest thing on the wheel, and the shift light's echo.
-    let gear_x = left + side_w + GAP;
-    let gear_w = right - GAP - gear_x;
-    let gear_h = CELL_H * 3. + GAP * 2.;
-    well(hud, gear_x, PAD, gear_w, gear_h, 1.);
-    let engine = &car.spec.engine;
-    let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
-        / (engine.rev_limit - engine.idle_rpm))
-        .clamp(0., 1.) as f32;
-    let flash = car.powertrain.limiter && (race.time * 12.).sin() > 0.;
-    let gear_color = if flash || (rpm_fraction >= 0.92 && !car.powertrain.limiter) {
-        BLUE
-    } else {
-        colors.ink
-    };
     let gear = match car.powertrain.gear {
-        -1 => "R".to_string(),
-        0 => "N".to_string(),
+        -1 => "R".into(),
+        0 => "N".into(),
         n => n.to_string(),
     };
-    hud.segments(
-        250.,
-        (gear_x + gear_w * 0.5 + 10., PAD + 40.),
-        Align::Center,
-        gear_color,
+    let at_limit =
+        rev_light(session, 14, 15).is_some() && !matches!(race.phase, Phase::Countdown { .. });
+    readout(
+        hud,
+        style,
+        slot(268., 16., 232., 222.),
+        222.,
+        if at_limit { BLUE } else { WHITE },
         &gear,
     );
-    hud.text_mid(
-        &style.bold,
-        20.,
-        (gear_x + 14., PAD + gear_h - 30.),
-        Align::Left,
-        colors.muted,
-        "RPM",
-    );
-    hud.segments(
-        30.,
-        (gear_x + gear_w - 14., PAD + gear_h - 45.),
-        Align::Right,
-        colors.ink,
-        &format!(
-            "{:.0}",
-            (session.telemetry.rpm.value(car.powertrain.rpm) / 50.).round() * 50.
-        ),
-    );
-    if instruments::EnergyLamp::of(session).is_some() {
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(gear_x + 10., PAD + 304.),
-            egui::vec2(gear_w - 20., 40.),
-        );
-        instruments::power_lamp(hud, style, rect, 28., session);
-    } else if let Some(lamp) = instruments::DrsLamp::of(session) {
-        let (fill, ink) = match lamp {
-            instruments::DrsLamp::Off => (Color::from_rgb(20, 22, 23), colors.muted),
-            instruments::DrsLamp::Ready => (Color::from_rgb(20, 22, 23), GREEN),
-            instruments::DrsLamp::Open => (GREEN, Color::from_rgb(8, 9, 10)),
-        };
-        let (x, y, w, h) = (gear_x + 10., PAD + 304., gear_w - 20., 40.);
-        hud.fill_round(x, y, w, h, 4., fill);
-        if lamp == instruments::DrsLamp::Ready {
-            hud.stroke_round(x, y, w, h, 4., 2.5, GREEN);
-        }
-        hud.text_mid(
-            &style.bold,
-            28.,
-            (x + w * 0.5, y + h * 0.5),
-            Align::Center,
-            ink,
-            "DRS",
-        );
-    }
-    if let Some(refusal) = car.powertrain.last_refusal {
-        let text = match refusal {
+    // Refusals replace the RPM line, never the gear or energy readout.
+    if let Some(reason) = car.powertrain.last_refusal {
+        let message = match reason {
             ShiftRefusal::OverRev => "OVER-REV",
             ShiftRefusal::TooFast => "TOO FAST",
         };
-        hud.fill_round(gear_x + 8., PAD + 8., gear_w - 16., 44., 4., AMBER);
-        hud.text_mid(
-            &style.bold,
-            30.,
-            (gear_x + gear_w * 0.5, PAD + 30.),
-            Align::Center,
-            Color::from_rgb(10, 10, 10),
-            text,
+        readout(hud, style, slot(268., 238., 232., 84.), 46., AMBER, message);
+    } else {
+        let rpm = (session.telemetry.rpm.value(car.powertrain.rpm) / 50.).round() * 50.;
+        readout(hud, style, slot(268., 238., 232., 34.), 32., LABEL, "RPM");
+        readout(
+            hud,
+            style,
+            slot(268., 272., 232., 50.),
+            55.,
+            WHITE,
+            &format!("{rpm:.0}"),
         );
     }
-
-    // Pedal traces along the bottom edge.
-    let bar_y = hud.height() - PAD - 14.;
-    let bar_w = (hud.width() - PAD * 2. - GAP) * 0.5;
+    readout(
+        hud,
+        style,
+        slot(24., 330., 236., 72.),
+        53.,
+        WHITE,
+        &lap_clock(race, session.player),
+    );
+    instruments::power_lamp(hud, style, slot(268., 338., 232., 56.), 39., session);
+    for (axle, label) in ["F", "R"].into_iter().enumerate() {
+        let tyre = car.tyres[axle];
+        let band = TyreBand::of(tyre.temperature, car.setup.compound);
+        let temp = session.telemetry.temperatures[axle].value(tyre.temperature);
+        let x = 508. + axle as f32 * 120.;
+        readout(
+            hud,
+            style,
+            slot(x, 330., 116., 72.),
+            41.,
+            band.color(),
+            &format!("{label}{temp:.0}°"),
+        );
+        if car.wheels[axle * 2..axle * 2 + 2]
+            .iter()
+            .any(|w| w.locked || w.sliding > 0.3)
+        {
+            hud.stroke_round(x, 330., 116., 72., 4., 3., WHITE);
+        }
+    }
     let input = session.guidance.activity.input;
     for (x, value, color) in [
-        (PAD, session.telemetry.brake.value(input.brake), ACCENT),
+        (24., session.telemetry.brake.value(input.brake), ACCENT),
         (
-            PAD + bar_w + GAP,
+            390.,
             session.telemetry.throttle.value(input.throttle),
             GREEN,
         ),
     ] {
-        hud.fill_round(x, bar_y, bar_w, 14., 3., Color::from_rgb(16, 19, 20));
-        hud.fill_round(x, bar_y, bar_w * value.clamp(0., 1.) as f32, 14., 3., color);
+        hud.fill_rect(x, 411., 354., 14., PANEL);
+        hud.fill_rect(x, 411., 354. * value.clamp(0., 1.) as f32, 14., color);
     }
 }
 

@@ -76,7 +76,6 @@ pub(super) fn session() -> Session {
         impact: 0.,
         pending_impact: 0.,
         contacts: Vec::new(),
-        drift_score: default(),
         screen: menu::Screen::Racing,
     }
 }
@@ -181,9 +180,9 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
     let rest = Transform::from_xyz(0., 0.6, 0.7).with_rotation(Quat::from_rotation_x(0.15));
     let entities: Vec<_> = [
         assets::RigKind::Steering,
-        assets::RigKind::Upright,
+        assets::RigKind::Upright(0),
         assets::RigKind::Drs,
-        assets::RigKind::Upright,
+        assets::RigKind::Upright(1),
     ]
     .into_iter()
     .enumerate()
@@ -213,11 +212,14 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
         .id();
     app.update();
     let chassis = app.world().get::<Transform>(body).unwrap();
+    let car = &app.world().resource::<Session>().race.entrants[0].car;
+    let upright =
+        |index| Quat::from_rotation_y(car.spec.wheel_steer(index, 0.2, car.speed()) as f32);
     for (entity, rotation) in entities.iter().zip([
         Quat::from_rotation_z(-1.2),
-        Quat::from_rotation_y(0.2),
+        upright(0),
         Quat::from_rotation_x(-0.25),
-        Quat::from_rotation_y(0.2),
+        upright(1),
     ]) {
         let transform = app.world().get::<Transform>(*entity).unwrap();
         if *entity != entities[1] && *entity != entities[3] {
@@ -263,6 +265,78 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
 }
 
 #[test]
+fn gen26_only_rotors_spin_while_all_four_uprights_follow_travel() {
+    let mut state = session();
+    let car = &mut state.race.entrants[0].car;
+    car.visual_steer = 0.24;
+    for (i, wheel) in car.wheels.iter_mut().enumerate() {
+        wheel.rotation = 1.8 + i as f64 * 0.2;
+        wheel.ground_height = 0.05 * i as f64;
+    }
+    state.poses.record(&state.race);
+    let mut app = App::new();
+    app.insert_resource(state)
+        .init_resource::<Time<Fixed>>()
+        .add_systems(Update, assets::sync_cars);
+    let pairs: Vec<_> = (0..4)
+        .map(|i| {
+            let rest = Transform::from_xyz(
+                if i % 2 == 0 { 0.775 } else { -0.775 },
+                0.3542,
+                if i < 2 { 1.7 } else { -1.7 },
+            );
+            let wheel = app
+                .world_mut()
+                .spawn((
+                    assets::WheelVisual {
+                        entrant: 0,
+                        wheel: i,
+                        rest,
+                    },
+                    rest,
+                ))
+                .id();
+            let upright = app
+                .world_mut()
+                .spawn((
+                    assets::RigPart {
+                        entrant: 0,
+                        kind: assets::RigKind::Upright(i),
+                        rest,
+                    },
+                    rest,
+                ))
+                .id();
+            (wheel, upright)
+        })
+        .collect();
+    let links = app
+        .world_mut()
+        .spawn((
+            assets::Suspension(0),
+            bevy::mesh::morph::MorphWeights::new(vec![0.; 4], None).unwrap(),
+        ))
+        .id();
+    app.update();
+    for (i, (wheel, upright)) in pairs.into_iter().enumerate() {
+        let rotor = app.world().get::<Transform>(wheel).unwrap();
+        let fixed = app.world().get::<Transform>(upright).unwrap();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(links)
+            .unwrap();
+        assert!((weights.weights()[i] * 0.1 - (fixed.translation.y - 0.3542)).abs() < 1e-6);
+        assert_eq!(rotor.translation, fixed.translation);
+        assert!(rotor.rotation.abs_diff_eq(
+            fixed.rotation * Quat::from_rotation_x(1.8 + i as f32 * 0.2),
+            1e-5
+        ));
+        assert!((fixed.rotation * Vec3::Y).z.abs() < 1e-5);
+        assert_eq!((fixed.rotation * Vec3::Z).x > 0.1, i < 2);
+    }
+}
+
+#[test]
 fn bevy_transforms_preserve_wheel_pivots_and_camera_cycle() {
     let mut session = session();
     let car = &mut session.race.entrants[0].car;
@@ -305,7 +379,8 @@ fn bevy_transforms_preserve_wheel_pivots_and_camera_cycle() {
         - tyre.width as f32 * 0.5 * axle_y;
     assert!((bottom - car.wheels[0].ground_height as f32).abs() < 1e-4);
     assert!(transform.rotation.abs_diff_eq(
-        Quat::from_rotation_y(0.2) * Quat::from_rotation_x(1.4),
+        Quat::from_rotation_y(car.spec.wheel_steer(0, 0.2, car.speed()) as f32)
+            * Quat::from_rotation_x(1.4),
         1e-5
     ));
     assert!(app
@@ -501,20 +576,11 @@ struct MenuProbe {
     completed: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(feature = "exp")]
 const MENU_CASES: [(&str, &str, camera::Mode); 4] = [
-    ("silverstone", "gen22", camera::Mode::Cockpit),
-    ("bahrain", "rb6", camera::Mode::Tv),
-    ("cota", "gen22", camera::Mode::Chase),
-    ("spa", "rb6", camera::Mode::Cockpit),
-];
-
-#[cfg(not(feature = "exp"))]
-const MENU_CASES: [(&str, &str, camera::Mode); 4] = [
-    ("spa", "gen22", camera::Mode::Cockpit),
-    ("spa", "rb6", camera::Mode::Tv),
-    ("spa", "rb6", camera::Mode::Chase),
-    ("spa", "gen22", camera::Mode::Chase),
+    ("spa", "gen26", camera::Mode::Cockpit),
+    ("spa", "gen26", camera::Mode::Tv),
+    ("spa", "gen26", camera::Mode::Chase),
+    ("spa", "gen26", camera::Mode::Chase),
 ];
 
 const HUD_CASES: [hud::Settings; 4] = [
@@ -552,7 +618,7 @@ fn menu_click(
 ) {
     use bevy_egui::egui::{Event, Modifiers, PointerButton};
     let control = if !frontend.widgets.contains_key(name)
-        && matches!(name, "Driving assistance" | "Track" | "Interface")
+        && matches!(name, "Driver assists" | "Race setup" | "Race HUD")
     {
         probe.navigation = Some(name.into());
         "settings-navigation"
@@ -690,7 +756,7 @@ fn menu_probe(
                     .any(|c| c.id == track && c.unavailable.is_none()));
             }
             menu_snapshot(&mut commands, &mut probe, "main-menu");
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 1;
             probe.ticks = 0;
         }
@@ -708,14 +774,14 @@ fn menu_probe(
             assert_eq!(frontend.corner_braking, 1.);
             assert!(frontend.aids.automatic_gears);
             menu_snapshot(&mut commands, &mut probe, "driving-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 3;
             probe.ticks = 0;
         }
         3 if probe.ticks > 12 => {
             assert!(frontend.tab == menu::Tab::Track);
             choose_menu_case(&mut frontend, probe.case);
-            menu_click(&mut probe, &mut inputs, &frontend, "Interface");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race HUD");
             probe.stage = 14;
             probe.ticks = 0;
         }
@@ -744,7 +810,7 @@ fn menu_probe(
             if probe.case == 0 {
                 menu_snapshot(&mut commands, &mut probe, "hud-settings");
             }
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 17;
             probe.ticks = 0;
         }
@@ -818,7 +884,7 @@ fn menu_probe(
         7 if probe.ticks > 12 => {
             assert_eq!(session.screen, menu::Screen::Paused);
             assert!(session.paused);
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 8;
             probe.ticks = 0;
         }
@@ -839,7 +905,7 @@ fn menu_probe(
             assert_eq!(session.corner_braking, 0.);
             assert!(!session.show_racing_line);
             menu_snapshot(&mut commands, &mut probe, "pause-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 11;
             probe.ticks = 0;
         }
@@ -869,8 +935,7 @@ fn menu_probe(
 fn rendered_game_flows() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS to generated assets");
     let size = std::env::var("F1_TEST_SIZE").unwrap_or_else(|_| "1280x720".into());
-    // F1_TEST_CAR=gen22 runs the same flow with the modern car's live wheel LCD.
-    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "rb6".into());
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
     let options = Options::parse(
         [
             "--assets",
@@ -950,7 +1015,11 @@ fn probe_assertions(
     wheels: Query<&assets::WheelVisual>,
     steering_wheels: Query<(&assets::SteeringWheelVisual, &Transform)>,
     rig_parts: Query<(&assets::RigPart, &Transform)>,
-    drivers: Query<&bevy::mesh::morph::MorphWeights, With<assets::DriverMorph>>,
+    drivers: Query<(
+        &assets::DriverMorph,
+        &Name,
+        &bevy::mesh::morph::MorphWeights,
+    )>,
     paddles: Query<(), With<assets::Paddle>>,
     bodies: Query<&assets::CarVisual>,
     meshes: Query<&Mesh3d>,
@@ -1007,30 +1076,35 @@ fn probe_assertions(
                         .count()
                     >= 1
             );
-            let has_distant_lod = session.identities.iter().any(Option::is_some)
-                && std::path::Path::new(&std::env::var("F1_TEST_ASSETS").unwrap())
-                    .join("cars/gen22/car_lod2.glb")
-                    .is_file();
-            let has_shadow_proxy = session.identities.iter().any(Option::is_some);
-            let visual_count = session.race.entrants.len()
-                + usize::from(has_shadow_proxy)
-                + if has_distant_lod {
-                    2 * (session.race.entrants.len() - 1)
-                } else {
-                    0
-                };
-            assert_eq!(wheels.iter().count(), visual_count * 4);
+            // GEN26 builds shadow geometry directly from each entrant's mesh.
+            // The proxy has no additional wheel rig.
+            assert_eq!(wheels.iter().count(), session.race.entrants.len() * 4);
             assert_eq!(bodies.iter().count(), session.race.entrants.len());
             if !session.rig.driver_poses.is_empty() {
-                // Exercise the real GLB loader and scene tagging for both LODs.
-                assert_eq!(drivers.iter().count(), 2);
-                assert_eq!(paddles.iter().count(), 2);
-                for weights in &drivers {
+                // Opponents can use different teams and driver morph layouts.
+                let player: Vec<_> = drivers
+                    .iter()
+                    .filter(|(driver, _, _)| driver.0 == session.player)
+                    .collect();
+                assert_eq!(player.len(), 2);
+                // GEN26 has no separate hinged paddle nodes.
+                let rig = &session.rig.paddles;
+                let expected = usize::from(rig.up_angle != 0.) + usize::from(rig.down_angle != 0.);
+                assert_eq!(paddles.iter().count(), expected);
+                for (_, name, weights) in player {
+                    // GEN26's suit carries two rigid grip bases. Its helmet
+                    // retains the three shift and DRS channels from the bake.
+                    let extra = match (session.rig.rigid_grips, name.as_str()) {
+                        (true, "driver") => 2,
+                        (true, "helmet") => 3,
+                        _ => {
+                            session.rig.driver_shift_poses.len()
+                                + usize::from(session.rig.driver_drs_pose.is_some())
+                        }
+                    };
                     assert_eq!(
                         weights.weights().len(),
-                        session.rig.driver_poses.len()
-                            + session.rig.driver_shift_poses.len()
-                            + usize::from(session.rig.driver_drs_pose.is_some())
+                        session.rig.driver_poses.len() + extra
                     );
                 }
             }
@@ -1039,7 +1113,7 @@ fn probe_assertions(
                 surfaces.iter().count() > 40,
                 "car material calibration did not run"
             );
-            let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "rb6".into());
+            let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
             assert!(session.race.entrants[session.player]
                 .car
                 .spec
@@ -1141,10 +1215,11 @@ fn probe_assertions(
 #[ignore = "requires a Vulkan display and F1_TEST_ASSETS"]
 fn rendered_car_review() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
     let team = std::env::var("F1_TEST_TEAM").unwrap_or_else(|_| "mclaren".into());
     let options = Options::parse(
         [
-            "--assets", &root, "--team", &team, "--car", "gen22", "--size", "1600x900", "--camera",
+            "--assets", &root, "--team", &team, "--car", &car, "--size", "1600x900", "--camera",
             "cockpit", "--mute", "--frames", "10000",
         ]
         .into_iter()
@@ -1162,10 +1237,29 @@ fn rendered_car_review() {
     app.add_systems(
         Update,
         (
-            car_review.after(camera::update),
+            car_review.after(effects::update),
             car_review_contract.after(assets::check_loading),
         ),
     );
+    if std::env::var_os("F1_TEST_BURNOUT").is_some() {
+        app.add_systems(
+            Update,
+            (|mut session: ResMut<Session>| {
+                if !session.ready {
+                    return;
+                }
+                session.paused = false;
+                session.race.time += 1. / 30.;
+                let player = session.player;
+                for wheel in &mut session.race.entrants[player].car.wheels[2..] {
+                    wheel.spinning = true;
+                    wheel.load = 3000.;
+                }
+            })
+            .after(camera::update)
+            .before(effects::update),
+        );
+    }
     assert!(app.run().is_success());
 }
 
@@ -1196,6 +1290,29 @@ fn car_review_contract(
     mut checked: Local<bool>,
 ) {
     if !session.ready || *checked {
+        return;
+    }
+    if options.car == "gen26" {
+        let mut applied = 0;
+        for (surface, name, handle, _) in &surfaces {
+            if let Some(path) = session.identities[surface.entrant]
+                .as_ref()
+                .and_then(|identity| {
+                    materials::car_texture(&options, identity, surface.lod, &name.0)
+                })
+            {
+                let material = materials.get(&handle.0).unwrap();
+                let texture = material.base_color_texture.as_ref().unwrap();
+                assert_eq!(
+                    server.get_path(texture.id()).unwrap().path(),
+                    std::path::Path::new(&path)
+                );
+                assert!(images.contains(texture.id()));
+                applied += 1;
+            }
+        }
+        info!("Checked {applied} GEN26 livery surfaces");
+        *checked = true;
         return;
     }
     // Assert the material seen by the renderer, including legacy asset packages.
@@ -1352,7 +1469,7 @@ fn car_review(
         }
     }
     if *frame % 60 == 50 && stage < 13 {
-        if stage == 5 || stage == 7 {
+        if options.car == "gen22" && (stage == 5 || stage == 7) {
             let view = cameras.iter().next().unwrap().0;
             let mut checked = 0;
             let team = &session.identities[session.player].as_ref().unwrap().team;
@@ -1641,12 +1758,16 @@ fn wheel_drs_assertions(
 #[ignore = "requires a Vulkan display and F1_TEST_ASSETS"]
 fn rendered_cockpit_lock_review() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
+    let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
+    let team = std::env::var("F1_TEST_TEAM").unwrap_or_default();
     let options = Options::parse(
         [
             "--assets",
             &root,
             "--car",
-            "gen22",
+            &car,
+            "--team",
+            &team,
             "--opponents",
             "1",
             "--grid",
@@ -1668,7 +1789,9 @@ fn rendered_cockpit_lock_review() {
         Update,
         (
             cockpit_lock_review.before(assets::sync_cars),
-            lock_view_assertions.after(assets::helmet_visibility),
+            lock_view_assertions
+                .after(assets::helmet_visibility)
+                .after(assets::sync_cars),
         ),
     );
     assert!(app.run().is_success());
@@ -1686,6 +1809,10 @@ struct LockProbe {
 
 fn lock_view_assertions(
     session: Res<Session>,
+    grips: Query<
+        (&assets::DriverMorph, &bevy::mesh::morph::MorphWeights),
+        Without<assets::DriverHelmet>,
+    >,
     helmets: Query<(&assets::DriverHelmet, &Visibility)>,
     surfaces: Query<
         (
@@ -1699,6 +1826,17 @@ fn lock_view_assertions(
 ) {
     if !session.ready {
         return;
+    }
+    if session.rig.rigid_grips {
+        assert_eq!(grips.iter().count(), session.race.entrants.len());
+        for (driver, morph) in &grips {
+            let weights = morph.weights();
+            assert!(matches!(weights.len(), 2 | 6));
+            let angle: f32 = -6. * session.race.entrants[driver.0].car.visual_steer as f32;
+            let pair = &weights[weights.len() - 2..];
+            assert!((pair[0] - pair[1] - angle.sin()).abs() < 1e-5);
+            assert!((1. - pair[0] - pair[1] - angle.cos()).abs() < 1e-5);
+        }
     }
     let entrants: std::collections::HashSet<_> =
         helmets.iter().map(|(helmet, _)| helmet.0).collect();
@@ -1737,7 +1875,7 @@ fn cockpit_lock_review(
     session.paused = true;
     *frame += 1;
     let stage = (*frame / 60).min(5) as usize;
-    let angle = [0., -0.18, -0.36, 0.36, 0., 0.][stage];
+    let angle = [0., -0.09, -0.36, 0.36, 0., 0.][stage];
     session.camera.select(if stage == 5 {
         camera::Mode::Chase
     } else {
@@ -1781,7 +1919,7 @@ fn rendered_menu_restarts() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS");
     let options = Options::parse(
         [
-            "--assets", &root, "--car", "gen22", "--team", "ferrari", "--driver", "hamilton",
+            "--assets", &root, "--car", "gen26", "--team", "ferrari", "--driver", "hamilton",
             "--size", "1280x720", "--mute",
         ]
         .into_iter()

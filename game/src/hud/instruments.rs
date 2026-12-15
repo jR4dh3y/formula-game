@@ -67,9 +67,8 @@ fn drs_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, lamp: Opti
 pub(super) struct EnergyLamp {
     /// Battery charge, 0..1.
     pub charge: f32,
+    flow: Option<&'static str>,
     pub mode: racecraft_sim::hybrid::DeployMode,
-    /// Overtake mode is earned here and not yet used.
-    pub overtake_ready: bool,
     /// Wing elements in straight mode, 0..1.
     pub straight_mode: f32,
 }
@@ -78,33 +77,290 @@ impl EnergyLamp {
     pub(super) fn of(session: &Session) -> Option<Self> {
         let car = &session.race.entrants[session.player].car;
         let hybrid = car.spec.hybrid.as_ref()?;
-        let mode = car.battery.mode;
         Some(Self {
             charge: car.battery.charge(hybrid) as f32,
-            mode,
-            overtake_ready: car.drs.available
-                && mode != racecraft_sim::hybrid::DeployMode::Overtake,
+            mode: car.battery.mode,
+            flow: if car.battery.power < 0.
+                && car.battery.mode != racecraft_sim::hybrid::DeployMode::Harvest
+            {
+                Some(if car.battery.clipping {
+                    "CLIP"
+                } else {
+                    "REGEN"
+                })
+            } else if session.guidance.activity.input.brake > 0. {
+                if car.battery.energy >= hybrid.capacity {
+                    Some("FULL")
+                } else if car.battery.lap_harvest >= car.battery.recovery_limit(hybrid) {
+                    Some("LIMIT")
+                } else {
+                    None
+                }
+            } else if car.battery.overtake_ready(car.drs.available)
+                && car.battery.mode == racecraft_sim::hybrid::DeployMode::Normal
+            {
+                Some("READY")
+            } else {
+                None
+            },
             straight_mode: car.active_aero.position as f32,
         })
     }
 
-    fn label(&self) -> String {
+    fn label(self) -> &'static str {
+        if let Some(flow) = self.flow {
+            return flow;
+        }
         use racecraft_sim::hybrid::DeployMode;
         match self.mode {
-            DeployMode::Overtake => "OVERTAKE".into(),
-            DeployMode::Boost => "BOOST".into(),
-            DeployMode::Harvest => format!("HARVEST {:.0}%", self.charge * 100.),
-            DeployMode::Normal if self.overtake_ready => "OVT READY".into(),
-            DeployMode::Normal => format!("ERS {:.0}%", self.charge * 100.),
+            DeployMode::Normal => "NORMAL",
+            DeployMode::Harvest => "HARVEST",
+            DeployMode::Overtake => "OVERTAKE",
+            DeployMode::Boost => "BOOST",
+        }
+    }
+
+    fn color(self) -> Color {
+        if let Some(flow) = self.flow {
+            return if flow == "LIMIT" { AMBER } else { GREEN };
+        }
+        use racecraft_sim::hybrid::DeployMode;
+        match self.mode {
+            DeployMode::Normal => STRAIGHT_CYAN,
+            DeployMode::Boost => AMBER,
+            DeployMode::Overtake => OVERTAKE_PURPLE,
+            DeployMode::Harvest => GREEN,
+        }
+    }
+
+    fn charge_color(self) -> Color {
+        if self.charge <= 0.1 {
+            ACCENT
+        } else if self.charge < 0.25 {
+            AMBER
+        } else if self.mode == racecraft_sim::hybrid::DeployMode::Harvest {
+            GREEN
+        } else {
+            Color::from_rgb(236, 229, 105)
         }
     }
 }
 
-const ENERGY_BLUE: Color = Color::from_rgb(40, 140, 255);
-const OVERTAKE_PURPLE: Color = Color::from_rgb(190, 70, 255);
-const STRAIGHT_CYAN: Color = Color::from_rgb(60, 230, 230);
+const OVERTAKE_PURPLE: Color = Color::from_rgb(211, 146, 255);
+const STRAIGHT_CYAN: Color = Color::from_rgb(94, 215, 245);
 
-/// The DRS lamp, or on a 2026 car the battery and overtake cell in its place.
+pub(crate) fn progress(ui: &mut egui::Ui, label: &str, fraction: f32, color: Color) {
+    let (area, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.), egui::Sense::hover());
+    paint_meter(
+        ui.painter(),
+        area,
+        label,
+        egui::FontId::proportional(17.),
+        fraction,
+        color,
+        WHITE,
+    );
+}
+
+/// The egui shader interpolates the colour ramp. Clip both text passes to
+/// opposite sides of the same edge so even a half-filled digit stays crisp.
+fn paint_meter(
+    painter: &egui::Painter,
+    area: egui::Rect,
+    text: &str,
+    font: egui::FontId,
+    fraction: f32,
+    color: Color,
+    ink: Color,
+) {
+    let mut fill = area;
+    fill.max.x = area.left() + area.width() * fraction.clamp(0., 1.);
+    painter.rect_filled(area, 0., Color::from_rgb(32, 37, 40));
+    if fill.is_positive() {
+        let mut mesh = egui::Mesh::default();
+        let top = color.lerp_to_gamma(WHITE, 0.23);
+        let bottom = color.lerp_to_gamma(WELL, 0.14);
+        mesh.colored_vertex(fill.left_top(), top);
+        mesh.colored_vertex(fill.right_top(), top);
+        mesh.colored_vertex(fill.left_bottom(), bottom);
+        mesh.colored_vertex(fill.right_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(2, 1, 3);
+        painter.add(mesh);
+    }
+    let label = painter.layout_no_wrap(text.to_owned(), font, WHITE);
+    let origin = area.center() - label.size() * 0.5;
+    let mut empty = area;
+    empty.min.x = fill.right();
+    for (clip, ink) in [(fill, WELL), (empty, ink)] {
+        if clip.is_positive() {
+            painter
+                .with_clip_rect(clip)
+                .galley_with_override_text_color(origin, label.clone(), ink);
+        }
+    }
+}
+
+// Small angled LCD segments share the slant of the battery electrodes.
+// A partially lit segment keeps low values visible without rounding up.
+fn cells(hud: &Hud, area: egui::Rect, count: usize, fraction: f32, color: Color) {
+    let lean = area.height() * 0.18;
+    let step = (area.width() - lean) / count as f32;
+    let mut mesh = egui::Mesh::default();
+    let off = Color::from_rgb(33, 39, 38);
+    for i in 0..count {
+        let lit = (fraction * count as f32 - i as f32).clamp(0., 1.);
+        let base = off.lerp_to_gamma(color, lit);
+        let top = base.lerp_to_gamma(WHITE, lit * 0.28);
+        let bottom = base.lerp_to_gamma(WELL, lit * 0.22);
+        let x = area.left() + step * i as f32;
+        let w = step * 0.72;
+        let a = mesh.vertices.len() as u32;
+        mesh.colored_vertex(egui::pos2(x + lean, area.top()), top);
+        mesh.colored_vertex(egui::pos2(x + lean + w, area.top()), top);
+        mesh.colored_vertex(egui::pos2(x + w, area.bottom()), bottom);
+        mesh.colored_vertex(egui::pos2(x, area.bottom()), bottom);
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a, a + 2, a + 3);
+    }
+    hud.painter.add(mesh);
+}
+
+fn mode_legend(hud: &Hud, style: &HudStyle, lamp: EnergyLamp, at: (f32, f32), size: f32) {
+    hud.text_mid(
+        &style.bold,
+        size,
+        at,
+        Align::Center,
+        lamp.color(),
+        lamp.label(),
+    );
+}
+
+const ENERGY_WIDTH: f32 = 264.;
+const ENERGY_HEIGHT: f32 = 46.;
+
+fn energy_lcd(hud: &Hud, style: &HudStyle, lamp: EnergyLamp, (x, y): (f32, f32), s: f32) {
+    let colors = hud.finish.colors();
+    well(hud, x, y, ENERGY_WIDTH * s, ENERGY_HEIGHT * s, s);
+    let at = |u: f32, v: f32| (x + u * s, y + v * s);
+    let (bx, by) = at(9., 7.);
+    hud.stroke_round(bx, by, 111. * s, 32. * s, 4. * s, 2. * s, colors.muted);
+    hud.fill_round(
+        x + 121. * s,
+        y + 17. * s,
+        5. * s,
+        12. * s,
+        1. * s,
+        colors.muted,
+    );
+    cells(
+        hud,
+        rect(bx + 5. * s, by + 5. * s, 46. * s, 22. * s),
+        6,
+        lamp.charge,
+        lamp.charge_color(),
+    );
+    let pct = format!("{:.0}", lamp.charge * 100.);
+    let height = if pct.len() == 3 { 18. } else { 22. };
+    hud.segments(
+        height * s,
+        at(100., 23. - height / 2.),
+        Align::Right,
+        colors.ink,
+        &pct,
+    );
+    hud.text_mid(
+        &style.bold,
+        16. * s,
+        at(100., 25.),
+        Align::Left,
+        colors.ink,
+        "%",
+    );
+    mode_legend(hud, style, lamp, at(194., 23.), 22. * s);
+}
+
+/// The battery has a fixed empty/full scale. Reserve colour for the
+/// charge sweep so changing mode never changes the meaning of the scale.
+fn energy_dial(hud: &Hud, style: &HudStyle, lamp: EnergyLamp, c: (f32, f32), s: f32) {
+    let at = |x: f32, y: f32| (c.0 + x * s, c.1 + y * s);
+    let colors = hud.finish.colors();
+    bezel(hud, c, 86. * s, s);
+    let sweep = |fraction: f32| 146. + 248. * fraction;
+    let charge = if lamp.charge <= 0.1 {
+        ACCENT
+    } else {
+        Color::from_rgb(239, 202, 105)
+    };
+    arc(
+        hud,
+        c,
+        67. * s,
+        (sweep(0.), sweep(1.)),
+        4.5 * s,
+        Color::from_rgb(50, 54, 53),
+    );
+    if lamp.charge > 0. {
+        arc(
+            hud,
+            c,
+            67. * s,
+            (sweep(0.), sweep(lamp.charge)),
+            4.5 * s,
+            charge,
+        );
+    }
+    for i in 0..=20 {
+        let theta = sweep(i as f32 / 20.);
+        let major = i % 5 == 0;
+        hud.line(
+            polar(c, 78. * s, theta),
+            polar(c, if major { 70. * s } else { 74. * s }, theta),
+            if major { 1.8 * s } else { s },
+            if i < 2 {
+                ACCENT
+            } else if major {
+                colors.ink
+            } else {
+                colors.muted
+            },
+        );
+    }
+    for (x, label) in [(-48., "E"), (48., "F")] {
+        hud.text_mid(
+            &style.bold,
+            12. * s,
+            at(x, 30.),
+            Align::Center,
+            colors.ink,
+            label,
+        );
+    }
+    hud.text_mid(
+        &style.regular,
+        13. * s,
+        at(0., -35.),
+        Align::Center,
+        colors.muted,
+        "BATTERY",
+    );
+    let pct = format!("{:.0}%", lamp.charge * 100.);
+    let size = if pct.len() == 4 { 37. } else { 43. };
+    hud.text_mid(&style.bold, size * s, c, Align::Center, colors.ink, &pct);
+    hud.text_mid(
+        &style.bold,
+        17. * s,
+        at(0., 43.),
+        Align::Center,
+        colors.ink,
+        lamp.label(),
+    );
+    hud.glass(c, 79. * s);
+}
+
+/// Compact mode and charge readout on the actual steering wheel.
 pub(super) fn power_lamp(
     hud: &Hud,
     style: &HudStyle,
@@ -112,70 +368,49 @@ pub(super) fn power_lamp(
     text: f32,
     session: &Session,
 ) {
+    let Some(lamp) = EnergyLamp::of(session) else {
+        return aero_lamp(hud, style, session, rect, text);
+    };
+    let pct = format!("{:.0}%", lamp.charge * 100.);
+    let size = text.min(rect.width() * 0.127);
+    let mid = rect.center().y;
+    hud.text_mid(
+        &style.bold,
+        size,
+        (rect.left() + 2., mid),
+        Align::Left,
+        lamp.charge_color(),
+        &pct,
+    );
+    mode_legend(
+        hud,
+        style,
+        lamp,
+        (rect.left() + rect.width() * 0.68, mid),
+        size,
+    );
+}
+
+fn aero_lamp(hud: &Hud, style: &HudStyle, session: &Session, area: egui::Rect, size: f32) {
     let car = &session.race.entrants[session.player].car;
-    if !car.spec.aero.has_drs() && car.spec.hybrid.is_none() && car.spec.steer_lock > 0.5 {
-        // Road cars in drift mode: the handbrake, lit while held.
-        handbrake_lamp(hud, style, rect, text, session.controls.handbrake);
-        return;
-    }
-    match EnergyLamp::of(session) {
-        Some(lamp) => energy_lamp(hud, style, rect, text, lamp),
-        None => drs_lamp(hud, style, rect, text, DrsLamp::of(session)),
-    }
-}
-
-fn handbrake_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, held: bool) {
-    let radius = rect.height() * 0.22;
-    let (x, y, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
-    let red = Color::from_rgb(225, 40, 40);
-    let (fill, ink) = if held {
-        (red, Color::WHITE)
+    if car.spec.aero.active.is_some() {
+        let (label, ink) = if car.active_aero.position > 0.5 {
+            ("AERO  STRAIGHT", STRAIGHT_CYAN)
+        } else {
+            ("AERO  CORNER", DIM)
+        };
+        let fit = (area.width() / hud.text_width(&style.bold, size, label).max(1.)).min(1.);
+        hud.text_mid(
+            &style.bold,
+            size * fit,
+            (area.center().x, area.center().y),
+            Align::Center,
+            ink,
+            label,
+        );
     } else {
-        (Color::from_rgb(20, 22, 23), Color::from_gray(110))
-    };
-    hud.fill_round(x, y, w, h, radius, fill);
-    hud.text_mid(
-        &style.bold,
-        text * 0.75,
-        (rect.center().x, rect.center().y),
-        Align::Center,
-        ink,
-        "HANDBRAKE",
-    );
-}
-
-/// Battery charge as a fill, coloured by deploy mode, outlined when overtake
-/// mode is earned and edged cyan while the wings are in straight mode.
-fn energy_lamp(hud: &Hud, style: &HudStyle, rect: egui::Rect, text: f32, lamp: EnergyLamp) {
-    use racecraft_sim::hybrid::DeployMode;
-    let radius = rect.height() * 0.22;
-    let (x, y, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
-    hud.fill_round(x, y, w, h, radius, Color::from_rgb(20, 22, 23));
-    let fill = match lamp.mode {
-        DeployMode::Normal => ENERGY_BLUE,
-        DeployMode::Boost => AMBER,
-        DeployMode::Overtake => OVERTAKE_PURPLE,
-        DeployMode::Harvest => GREEN,
-    };
-    let filled =
-        (w * lamp.charge.clamp(0., 1.)).max(if lamp.charge > 0. { radius * 2. } else { 0. });
-    if filled > 0. {
-        hud.fill_round(x, y, filled, h, radius, fill.gamma_multiply(0.85));
+        drs_lamp(hud, style, area, size, DrsLamp::of(session));
     }
-    let edge = (h * 0.08).max(1.5);
-    if lamp.overtake_ready {
-        hud.stroke_round(x, y, w, h, radius, edge, OVERTAKE_PURPLE);
-    } else if lamp.straight_mode > 0.5 {
-        hud.stroke_round(x, y, w, h, radius, edge, STRAIGHT_CYAN);
-    }
-    hud.text_mid(
-        &style.bold,
-        text * 0.8,
-        (rect.center().x, rect.center().y),
-        Align::Center,
-        Color::WHITE,
-        &lamp.label(),
-    );
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
@@ -195,9 +430,12 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let pad = 14.0 * scale;
     let gap = 10.0 * scale;
     let dash_w = 508.0 * scale;
-    let led_h = 34.0 * scale;
+    let wheel_lights =
+        session.camera.mode == crate::camera::Mode::Cockpit && !session.rig.driver_poses.is_empty();
+    let led_h = if wheel_lights { 0. } else { 34.0 * scale };
     let main_h = 78.0 * scale;
     let lower_h = 46.0 * scale;
+    let lamp = EnergyLamp::of(session);
     let dash_h = pad + led_h + gap + main_h + gap + lower_h + 48.0 * scale;
     let px = width - dash_w - 24.0 * scale;
     let py = height - dash_h - 24.0 * scale;
@@ -208,12 +446,8 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         (px + 7. * scale, py + dash_h - 7. * scale),
         (px + dash_w - 7. * scale, py + dash_h - 7. * scale),
     ] {
-        hud.disc(
-            (x, y),
-            3.5 * scale,
-            Color::from_gray(97),
-            Color::from_gray(25),
-        );
+        hud.circle((x, y), 3.6 * scale, Color::from_gray(74));
+        hud.rim((x, y), 3.6 * scale, 2. * scale);
         hud.line(
             (x - 1.5 * scale, y),
             (x + 1.5 * scale, y),
@@ -224,57 +458,67 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let inner_x = px + pad;
     let inner_w = dash_w - pad * 2.0;
 
-    let engine = &car.spec.engine;
-    let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
-        / (engine.rev_limit - engine.idle_rpm))
-        .clamp(0.0, 1.0) as f32;
-    // Shift lights: green, red, then blue at the optimum change point.
-    let led_y = py + pad;
-    hud.fill_round(inner_x, led_y, inner_w, led_h, led_h * 0.5, WELL);
-    hud.stroke_round(
-        inner_x,
-        led_y,
-        inner_w,
-        led_h,
-        led_h * 0.5,
-        1.0 * scale,
-        WELL_RIM,
-    );
-    let lights = 15;
-    let led_pitch = (inner_w - led_h) / (lights - 1) as f32;
-    let flash = car.powertrain.limiter && (race.time * 12.0).sin() > 0.0;
-    for light in 0..lights {
-        let threshold = 0.55 + 0.45 * light as f32 / lights as f32;
-        let lit = rpm_fraction >= threshold;
-        let color = if light < 5 {
-            GREEN
-        } else if light < 10 {
-            ACCENT
-        } else {
-            BLUE
-        };
-        let color = if flash {
-            BLUE
-        } else if lit {
-            color
-        } else {
-            Color::from_rgb(80, 83, 69)
-        };
-        let centre = (
-            inner_x + led_h * 0.5 + light as f32 * led_pitch,
-            led_y + led_h * 0.5,
+    if !wheel_lights {
+        let engine = &car.spec.engine;
+        let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
+            / (engine.rev_limit - engine.idle_rpm))
+            .clamp(0.0, 1.0) as f32;
+        // Shift lights: green, red, then blue at the optimum change point.
+        let led_y = py + pad;
+        hud.fill_round(inner_x, led_y, inner_w, led_h, led_h * 0.5, WELL);
+        hud.stroke_round(
+            inner_x,
+            led_y,
+            inner_w,
+            led_h,
+            led_h * 0.5,
+            1.0 * scale,
+            WELL_RIM,
         );
-        hud.circle(centre, 12.0 * scale, Color::BLACK);
-        hud.disc(centre, 10.5 * scale, color, color.gamma_multiply(0.35));
-        // Lens highlight.
-        hud.circle(
-            (centre.0 - 3.0 * scale, centre.1 - 3.5 * scale),
-            3.0 * scale,
-            rgba(1.0, 1.0, 1.0, if flash || lit { 0.45 } else { 0.08 }),
-        );
+        let lights = 15;
+        let led_pitch = (inner_w - led_h) / (lights - 1) as f32;
+        let flash = car.powertrain.limiter && (race.time * 12.0).sin() > 0.0;
+        for light in 0..lights {
+            let threshold = 0.55 + 0.45 * light as f32 / lights as f32;
+            let lit = rpm_fraction >= threshold;
+            let color = if light < 5 {
+                GREEN
+            } else if light < 10 {
+                ACCENT
+            } else {
+                BLUE
+            };
+            let color = if flash {
+                BLUE
+            } else if lit {
+                color
+            } else {
+                Color::from_rgb(80, 83, 69)
+            };
+            let centre = (
+                inner_x + led_h * 0.5 + light as f32 * led_pitch,
+                led_y + led_h * 0.5,
+            );
+            if lit || flash {
+                hud.disc(
+                    centre,
+                    19. * scale,
+                    color.gamma_multiply(0.6),
+                    Color::TRANSPARENT,
+                );
+            }
+            hud.circle(centre, 12.0 * scale, Color::BLACK);
+            hud.rim(centre, 12.5 * scale, 2. * scale);
+            hud.disc(centre, 10.5 * scale, color, color.gamma_multiply(0.35));
+            // Lens highlight.
+            hud.circle(
+                (centre.0 - 3.0 * scale, centre.1 - 3.5 * scale),
+                3.0 * scale,
+                rgba(1.0, 1.0, 1.0, if flash || lit { 0.45 } else { 0.08 }),
+            );
+        }
     }
-
-    let main_y = led_y + led_h + gap;
+    let main_y = py + pad + led_h + gap;
     let gear_w = 92.0 * scale;
     let side_w = (inner_w - gear_w - gap * 2.0) * 0.5;
     let gear_x = inner_x + side_w + gap;
@@ -289,6 +533,20 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         Align::Left,
         "LAP",
     );
+    if lamp.is_some() {
+        aero_lamp(
+            hud,
+            style,
+            session,
+            rect(
+                inner_x + 48. * scale,
+                main_y + 7. * scale,
+                side_w - 58. * scale,
+                17. * scale,
+            ),
+            14. * scale,
+        );
+    }
     let value_y = main_y + 27.0 * scale;
     let value_size = 42.0 * scale;
     hud.segments(
@@ -372,9 +630,13 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         &kmh.to_string(),
     );
 
-    // Lower row: lap time on the left and the live sector clock on the right.
+    // Keep lap time and hybrid status on the same row.
     let lower_y = main_y + main_h + 14. * scale;
-    let time_w = speed_x - gap - inner_x;
+    let time_w = if lamp.is_some() {
+        inner_w - ENERGY_WIDTH * scale - gap
+    } else {
+        speed_x - gap - inner_x
+    };
     well(hud, inner_x, lower_y, time_w, lower_h, scale);
     caption(
         hud,
@@ -384,8 +646,8 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         Align::Left,
         "LAP TIME",
     );
-    let lower_size = 25.0 * scale;
-    let lower_value_y = lower_y + 11.0 * scale;
+    let lower_size = if lamp.is_some() { 22. } else { 25. } * scale;
+    let lower_value_y = lower_y + (lower_h - lower_size) * 0.5;
     hud.segments(
         lower_size,
         (inner_x + time_w - 12.0 * scale, lower_value_y),
@@ -393,20 +655,23 @@ fn segments(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         ink,
         &lap_clock(race, session.player),
     );
-    // Sector timing lives in the timing strip; this cell is the DRS lamp.
-    well(hud, speed_x, lower_y, side_w, lower_h, scale);
-    power_lamp(
-        hud,
-        style,
-        rect(
-            speed_x + 6. * scale,
-            lower_y + 6. * scale,
-            side_w - 12. * scale,
-            lower_h - 12. * scale,
-        ),
-        22. * scale,
-        session,
-    );
+    if let Some(lamp) = lamp {
+        energy_lcd(hud, style, lamp, (inner_x + time_w + gap, lower_y), scale);
+    } else {
+        well(hud, speed_x, lower_y, side_w, lower_h, scale);
+        aero_lamp(
+            hud,
+            style,
+            session,
+            rect(
+                speed_x + 6. * scale,
+                lower_y + 6. * scale,
+                side_w - 12. * scale,
+                lower_h - 12. * scale,
+            ),
+            20. * scale,
+        );
+    }
     if let Some(text) = refusal {
         let tag_w = hud.text_width(&style.bold, 20.0 * scale, text) + 24.0 * scale;
         let tag_x = gear_x + gear_w * 0.5 - tag_w * 0.5;
@@ -502,32 +767,31 @@ fn arc(
     ));
 }
 
-/// One input bar, shared by both layouts so pedals never appear twice. The
-/// bar is the reading; a percentage beside it would only repeat it.
-fn pedal(hud: &Hud, style: &HudStyle, rect: egui::Rect, label: &str, value: f32, color: Color) {
-    let scale = rect.height() / 30.;
+/// Keep the label fixed on the faceplate and light the individual segments.
+fn pedal(hud: &Hud, style: &HudStyle, area: egui::Rect, label: &str, value: f32, color: Color) {
+    let s = area.height() / 28.;
+    let start = if area.width() > 180. * s { 75. } else { 44. } * s;
+    let y = area.center().y;
     hud.text_mid(
         &style.bold,
-        12. * scale,
-        (rect.left(), rect.top() + 8. * scale),
+        14. * s,
+        (area.left() + 3. * s, y),
         Align::Left,
         hud.finish.colors().muted,
         label,
     );
-    hud.fill_round(
-        rect.left(),
-        rect.bottom() - 6. * scale,
-        rect.width(),
-        5. * scale,
-        scale,
-        Color::from_rgb(3, 9, 11),
-    );
-    hud.fill_round(
-        rect.left(),
-        rect.bottom() - 6. * scale,
-        rect.width() * value,
-        5. * scale,
-        scale,
+    let w = area.width() - start;
+    hud.fill_round(area.left() + start, y - 10. * s, w, 20. * s, 3. * s, WELL);
+    cells(
+        hud,
+        rect(
+            area.left() + start + 3. * s,
+            y - 7. * s,
+            w - 6. * s,
+            14. * s,
+        ),
+        if w > 120. * s { 18 } else { 10 },
+        value,
         color,
     );
 }
@@ -539,19 +803,13 @@ fn bezel(hud: &Hud, c: (f32, f32), r: f32, scale: f32) {
         r + 2. * scale,
         Color::from_black_alpha(90),
     );
-    hud.disc(c, r, Color::from_gray(134), Color::from_gray(28));
-    hud.disc(
-        c,
-        r - 2. * scale,
-        Color::from_gray(42),
-        Color::from_gray(104),
-    );
-    hud.circle(c, r - 4. * scale, Color::from_rgb(5, 6, 7));
+    hud.circle(c, r, Color::from_rgb(4, 5, 6));
+    hud.rim(c, r, 6.5 * scale);
     hud.disc(
         c,
         r - 7. * scale,
-        Color::from_rgb(31, 33, 34),
-        Color::from_rgb(13, 15, 16),
+        Color::from_rgb(38, 39, 40),
+        Color::from_rgb(8, 10, 11),
     );
 }
 
@@ -567,8 +825,15 @@ struct Dial {
 }
 
 impl Dial {
+    const START: f32 = 150.;
+    const SWEEP: f32 = 240.;
+
+    fn angle(fraction: f32) -> f32 {
+        Self::START + fraction * Self::SWEEP
+    }
+
     fn point(&self, fraction: f32, radius: f32) -> (f32, f32) {
-        polar(self.center, self.radius * radius, 135. + fraction * 270.)
+        polar(self.center, self.radius * radius, Self::angle(fraction))
     }
 
     fn fraction(&self, value: f32) -> f32 {
@@ -583,7 +848,7 @@ impl Dial {
                 hud,
                 self.center,
                 self.radius * 0.86,
-                (135. + from * 270., 135. + to * 270.),
+                (Self::angle(from), Self::angle(to)),
                 self.radius * 0.06,
                 color,
             );
@@ -612,7 +877,16 @@ impl Dial {
                 ink
             };
             hud.line(
-                self.point(fraction, if major { 0.75 } else { 0.82 }),
+                self.point(
+                    fraction,
+                    if major {
+                        0.75
+                    } else if i % 4 == 0 {
+                        0.81
+                    } else {
+                        0.85
+                    },
+                ),
                 self.point(fraction, 0.89),
                 if major { 1.8 } else { 0.8 } * scale,
                 color,
@@ -638,30 +912,111 @@ impl Dial {
     }
 
     fn pointer(&self, hud: &Hud, value: f32, length: f32, color: Color, scale: f32) {
-        let theta = 135. + self.fraction(value) * 270.;
+        let theta = Self::angle(self.fraction(value));
         let points = [
             polar(self.center, self.radius * 0.17, theta + 180.),
             polar(self.center, 2. * scale, theta + 90.),
             polar(self.center, self.radius * length, theta),
             polar(self.center, 2. * scale, theta - 90.),
         ];
+        let pts = points.map(|(x, y)| egui::pos2(x, y));
+        let offset = egui::vec2(1.5, 3.) * scale;
         hud.painter.add(egui::Shape::convex_polygon(
-            points.into_iter().map(|p| egui::pos2(p.0, p.1)).collect(),
+            pts.map(|p| p + offset).to_vec(),
+            Color::from_black_alpha(155),
+            egui::Stroke::NONE,
+        ));
+        hud.painter.add(egui::Shape::convex_polygon(
+            pts.to_vec(),
             color,
             egui::Stroke::NONE,
         ));
+        hud.painter.add(egui::Shape::convex_polygon(
+            vec![pts[0], pts[1], pts[2]],
+            Color::from_white_alpha(91),
+            egui::Stroke::NONE,
+        ));
+        hud.circle(
+            (self.center.0 + offset.x, self.center.1 + offset.y),
+            8. * scale,
+            Color::from_black_alpha(144),
+        );
         hud.disc(
             self.center,
-            6. * scale,
-            Color::from_gray(111),
-            Color::from_gray(21),
+            8. * scale,
+            Color::from_gray(64),
+            Color::from_gray(16),
         );
-        hud.circle(self.center, 2. * scale, Color::from_gray(12));
+        hud.rim(self.center, 8. * scale, 3.5 * scale);
     }
 }
 
-/// One rev counter carries the whole drive: speed and gear on its face,
-/// pedal travel in the arc gap below the sweep, shift light in the gear bezel.
+/// Print each letter tangent to its pedal scale. The text reads from
+/// left to right along the inside of the lower half of the dial.
+fn pedal_legend(
+    hud: &Hud,
+    style: &HudStyle,
+    center: (f32, f32),
+    radius: f32,
+    angle: f32,
+    label: &str,
+) {
+    let size = radius * 0.102;
+    let tracking = size * 0.085;
+    let font = egui::FontId::new(size, style.bold.clone());
+    let ink = hud.finish.colors().ink;
+    let glyphs = label
+        .chars()
+        .map(|ch| {
+            hud.painter
+                .layout_no_wrap(ch.to_string(), font.clone(), ink)
+        })
+        .collect::<Vec<_>>();
+    let width = glyphs.iter().map(|g| g.size().x + tracking).sum::<f32>() - tracking;
+    let mut cursor = -width * 0.5;
+    for glyph in glyphs {
+        let width = glyph.size().x;
+        let theta = angle.to_radians() - (cursor + width * 0.5) / radius;
+        let pos = egui::pos2(
+            center.0 + radius * theta.cos(),
+            center.1 + radius * theta.sin(),
+        ) - glyph.size() * 0.5;
+        hud.painter.add(
+            egui::epaint::TextShape::new(pos, glyph, ink).with_angle_and_anchor(
+                theta - std::f32::consts::FRAC_PI_2,
+                egui::Align2::CENTER_CENTER,
+            ),
+        );
+        cursor += width + tracking;
+    }
+}
+
+/// Rear view of the wing between the two pedal scales. The flap
+/// presents its broad face in corners and rotates edge-on on straights.
+fn wing(hud: &Hud, (x, y): (f32, f32), s: f32, straight: f32) {
+    let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+    let colors = hud.finish.colors();
+    let height = 2.5 + 4.5 * (1. - straight.clamp(0., 1.));
+    for side in [-1., 1.] {
+        hud.line(at(side * 18., -8.), at(side * 16., 5.), 2.6 * s, colors.ink);
+        hud.line(at(side * 4., 3.), at(side * 2., 9.), 2. * s, colors.muted);
+    }
+    hud.fill_rect(
+        x - 15. * s,
+        y - (2. + height) * s,
+        30. * s,
+        height * s,
+        colors.ink,
+    );
+    hud.painter.add(egui::Shape::line(
+        [at(-16., 1.), at(-10., 3.), at(10., 3.), at(16., 1.)]
+            .map(Into::into)
+            .to_vec(),
+        egui::Stroke::new(2. * s, colors.muted),
+    ));
+}
+
+/// Keep the readouts below the spindle, clear of the needle sweep.
 fn gauges(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let race = &session.race;
     let car = &race.entrants[session.player].car;
@@ -674,65 +1029,95 @@ fn gauges(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let at = |x: f32, y: f32| (c.0 + x * r, c.1 + y * r);
     let engine = &car.spec.engine;
     let maximum = (engine.rev_limit / 1000.).ceil() as f32;
+    let redline = 0.92;
     let tach = Dial {
         center: c,
         radius: r,
         minimum: 0.,
         maximum,
-        divisions: (maximum * 2.) as usize,
-        major_every: 4,
-        redline: Some(0.92),
+        divisions: (maximum * 4.) as usize,
+        major_every: 8,
+        redline: Some(redline),
     };
     tach.face(hud, style, scale);
     hud.text_mid(
-        &style.bold,
-        11. * scale,
-        at(0., -0.44),
+        &style.regular,
+        14. * scale,
+        at(0., -0.31),
         Align::Center,
         colors.muted,
         "RPM × 1000",
     );
-    hud.text_mid(
-        &style.bold,
-        0.2 * r,
-        at(0., -0.25),
-        Align::Center,
-        colors.ink,
-        &format!("{:.0}", session.telemetry.speed.value(car.speed() * 3.6)),
+    // Light the redline itself on upshift. The gear stays in the same ink.
+    let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
+        / (engine.rev_limit - engine.idle_rpm))
+        .clamp(0.0, 1.0);
+    let flash = car.powertrain.limiter && (race.time * 12.).sin() > 0.;
+    if rpm_fraction >= f64::from(redline) && (!car.powertrain.limiter || flash) {
+        arc(
+            hud,
+            c,
+            0.92 * r,
+            (Dial::angle(redline), Dial::angle(1.)),
+            scale * 3.,
+            colors.ink,
+        );
+    }
+    tach.needle(
+        hud,
+        session.telemetry.rpm.value(car.powertrain.rpm) as f32 / 1000.,
+        ACCENT,
+        scale,
     );
-    hud.text_mid(
-        &style.bold,
-        10. * scale,
-        at(0., -0.11),
-        Align::Center,
-        colors.muted,
-        "KM/H",
-    );
-
+    let gear = match car.powertrain.gear {
+        -1 => "R".to_string(),
+        0 => "N".to_string(),
+        n => n.to_string(),
+    };
+    let speed = format!("{:.0}", session.telemetry.speed.value(car.speed() * 3.6));
+    hud.line(at(0.10, 0.21), at(0.10, 0.489), scale, colors.edge);
+    for (x, value, unit) in [(-0.112, &speed, "KM/H"), (0.237, &gear, "GEAR")] {
+        hud.text_mid(
+            &style.bold,
+            37. * scale,
+            at(x, 0.312),
+            Align::Center,
+            colors.ink,
+            value,
+        );
+        hud.text_mid(
+            &style.bold,
+            11. * scale,
+            at(x, 0.47),
+            Align::Center,
+            colors.muted,
+            unit,
+        );
+    }
     // Pedal travel fills inward from both ends of the gap under the sweep.
     for (start, direction, value, color, label) in [
         (
-            130.,
+            136.,
             -1.,
             session
                 .telemetry
                 .brake
                 .value(session.guidance.activity.input.brake),
             ACCENT,
-            "BRK",
+            "BRAKE",
         ),
         (
-            50.,
+            44.,
             1.,
             session
                 .telemetry
                 .throttle
                 .value(session.guidance.activity.input.throttle),
             GREEN,
-            "THR",
+            "THROTTLE",
         ),
     ] {
-        let span = 34.;
+        let span = 36.;
         arc(
             hud,
             c,
@@ -751,73 +1136,36 @@ fn gauges(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
                 color,
             );
         }
-        hud.text_mid(
-            &style.bold,
-            9. * scale,
-            polar(c, r * 0.74, start + direction * span * 0.5),
-            Align::Center,
-            colors.muted,
+        pedal_legend(
+            hud,
+            style,
+            c,
+            r * 0.758,
+            start + direction * span * 0.5,
             label,
         );
     }
 
-    // Gear window doubles as the shift light.
-    let rpm_fraction = ((car.powertrain.rpm - engine.idle_rpm)
-        / (engine.rev_limit - engine.idle_rpm))
-        .clamp(0.0, 1.0) as f32;
-    let flash = car.powertrain.limiter && (race.time * 12.0).sin() > 0.0;
-    let shift = rpm_fraction >= 0.92 && !car.powertrain.limiter || flash;
-    let (gw, gh) = (0.3 * r, 0.3 * r);
-    let (gx, gy) = (c.0 - gw * 0.5, c.1 + 0.24 * r);
-    if shift {
-        hud.fill_round(
-            gx - 4. * scale,
-            gy - 4. * scale,
-            gw + 8. * scale,
-            gh + 8. * scale,
-            7. * scale,
-            BLUE.gamma_multiply(0.35),
+    if let Some(lamp) = EnergyLamp::of(session) {
+        energy_dial(
+            hud,
+            style,
+            lamp,
+            (c.0 - 244. * scale, c.1 + 78. * scale),
+            scale,
+        );
+        wing(hud, at(0., 0.809), scale, lamp.straight_mode);
+    } else {
+        aero_lamp(
+            hud,
+            style,
+            session,
+            rect(c.0 - 0.2 * r, c.1 + 0.61 * r, 0.4 * r, 0.11 * r),
+            0.075 * r,
         );
     }
-    well(hud, gx, gy, gw, gh, scale);
-    hud.stroke_round(
-        gx,
-        gy,
-        gw,
-        gh,
-        3. * scale,
-        if shift { 2. } else { 1. } * scale,
-        if shift { BLUE } else { WELL_RIM },
-    );
-    let gear = match car.powertrain.gear {
-        -1 => "R".to_string(),
-        0 => "N".to_string(),
-        n => n.to_string(),
-    };
-    hud.text_mid(
-        &style.bold,
-        0.26 * r,
-        (c.0, gy + gh * 0.5),
-        Align::Center,
-        colors.ink,
-        &gear,
-    );
-    // DRS sits in the free arc gap beneath the gear window.
-    let (lw, lh) = (0.3 * r, 0.11 * r);
-    power_lamp(
-        hud,
-        style,
-        rect(c.0 - lw * 0.5, c.1 + 0.59 * r, lw, lh),
-        0.075 * r,
-        session,
-    );
-    tach.needle(
-        hud,
-        session.telemetry.rpm.value(car.powertrain.rpm) as f32 / 1000.,
-        ACCENT,
-        scale,
-    );
 
+    hud.glass(c, r - 7. * scale);
     if let Some(refusal) = car.powertrain.last_refusal {
         let text = match refusal {
             ShiftRefusal::OverRev => "OVER-REV",
@@ -842,14 +1190,14 @@ pub(super) fn tyres(hud: &Hud, style: &HudStyle, session: &Session, layout: Layo
 }
 
 /// LCD tyre module matching the segmented dash: per-axle temperature and wear
-/// windows, then tow and wake as LED bars.
+/// windows, then tow and wake as segmented readouts.
 fn tyre_display(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
     let car = &session.race.entrants[session.player].car;
     let compound = car.setup.compound;
     let pad = 14. * scale;
     let gap = 10. * scale;
     let tyre_h = 72. * scale;
-    let aero_h = 38. * scale;
+    let aero_h = 28. * scale;
     let header_h = 22. * scale;
     let panel_w = 330. * scale;
     let panel_h = pad + header_h + tyre_h + gap + aero_h + pad;
@@ -952,33 +1300,14 @@ fn tyre_display(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
         ),
     ] {
         let x = px + pad + slot as f32 * (cell_w + gap);
-        well(hud, x, aero_y, cell_w, aero_h, scale);
-        caption(
+        pedal(
             hud,
             style,
-            13. * scale,
-            (x + 10. * scale, aero_y + 10. * scale),
-            Align::Left,
+            rect(x, aero_y, cell_w, aero_h),
             label,
+            value as f32,
+            color,
         );
-        let bars = 10;
-        let bar_x = x + 56. * scale;
-        let bar_w = x + cell_w - 10. * scale - bar_x;
-        let pitch = bar_w / bars as f32;
-        for bar in 0..bars {
-            let lit = value as f32 >= (bar as f32 + 0.5) / bars as f32;
-            hud.fill_rect(
-                bar_x + bar as f32 * pitch,
-                aero_y + 11. * scale,
-                pitch - 2. * scale,
-                16. * scale,
-                if lit {
-                    color
-                } else {
-                    Color::from_rgb(28, 29, 28)
-                },
-            );
-        }
     }
 }
 
@@ -1272,12 +1601,87 @@ fn tyre_dials(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
             egui::Stroke::new(1.5 * scale, Color::from_rgb(8, 9, 10)),
         ));
     }
+    hud.glass(c, r - 7. * scale);
+}
+
+/// Use the dashboard's real battery geometry and map colours on the ERS page.
+pub(crate) fn energy_example(
+    ui: &mut egui::Ui,
+    mode: racecraft_sim::hybrid::DeployMode,
+    key: &str,
+    hint: &str,
+) {
+    use racecraft_sim::hybrid::DeployMode::*;
+    let lamp = EnergyLamp {
+        charge: match mode {
+            Normal => 0.72,
+            Boost => 0.18,
+            Overtake => 0.63,
+            Harvest => 0.48,
+        },
+        mode,
+        flow: None,
+        straight_mode: 0.,
+    };
+    let style = HudStyle {
+        regular: FontFamily::Name("regular".into()),
+        bold: FontFamily::Name("bold".into()),
+    };
+    let wide = ui.available_width() >= 610.;
+    let layout = if wide {
+        egui::Layout::left_to_right(egui::Align::Center)
+    } else {
+        egui::Layout::top_down(egui::Align::Min)
+    };
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ENERGY_HEIGHT + 4.),
+        layout,
+        |ui| {
+            let s = (ui.available_width() / ENERGY_WIDTH).min(1.);
+            let (r, _) = ui.allocate_exact_size(
+                egui::vec2(ENERGY_WIDTH, ENERGY_HEIGHT) * s,
+                egui::Sense::hover(),
+            );
+            let hud = Hud {
+                painter: ui.painter().clone(),
+                size: r.size(),
+                finish: Finish::Digital,
+            };
+            energy_lcd(&hud, &style, lamp, (r.left(), r.top()), s);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(key).on_hover_text(hint);
+            });
+        },
+    );
 }
 
 #[cfg(test)]
-mod drs_tests {
+mod tests {
     use super::*;
     use racecraft_sim::drs::Zone;
+
+    #[test]
+    fn mode_changes_do_not_replace_battery_charge_with_overtake_allowance() {
+        use racecraft_sim::hybrid::DeployMode;
+        let mut session = crate::tests::session();
+        let player = session.player;
+        let car = &mut session.race.entrants[player].car;
+        car.spec = std::sync::Arc::new(racecraft_sim::CarSpec::gen26(car.spec.wheels, 5.45, 1.92));
+        let spec = car.spec.hybrid.as_ref().unwrap();
+        car.battery.energy = spec.capacity * 0.7;
+        car.battery.power = spec.mguk_power;
+        car.battery.mode = DeployMode::Normal;
+        let normal = EnergyLamp::of(&session).unwrap();
+        session.race.entrants[player].car.drs.available = true;
+        assert_eq!(normal.label(), "NORMAL");
+        assert_eq!(EnergyLamp::of(&session).unwrap().label(), "READY");
+        session.race.entrants[player].car.battery.mode = DeployMode::Overtake;
+        let lamp = EnergyLamp::of(&session).unwrap();
+        assert_eq!((lamp.charge, lamp.mode), (0.7, DeployMode::Overtake));
+        session.race.entrants[player].car.battery.power = -350_000.;
+        let spent = EnergyLamp::of(&session).unwrap();
+        assert_eq!((spent.charge, spent.label()), (0.7, "REGEN"));
+    }
 
     #[test]
     fn drs_lamp_tracks_the_players_flap() {

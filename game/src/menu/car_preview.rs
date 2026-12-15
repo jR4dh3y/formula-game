@@ -18,6 +18,9 @@ const SIZE: (u32, u32) = (1200, 620);
 #[derive(Component)]
 pub(crate) struct PreviewCamera;
 
+#[derive(Component)]
+pub(crate) struct PreviewLight;
+
 #[derive(Resource)]
 pub(crate) struct CarPreview {
     texture: egui::TextureId,
@@ -25,7 +28,6 @@ pub(crate) struct CarPreview {
     root: Option<Entity>,
     asset: Option<Handle<WorldAsset>>,
     textures: Vec<Handle<Image>>,
-    livery_path: Option<String>,
     scene_ready: bool,
     pub(super) ready: bool,
     failed: bool,
@@ -42,7 +44,6 @@ impl CarPreview {
             root: None,
             asset: None,
             textures: Vec::new(),
-            livery_path: None,
             scene_ready: false,
             ready: false,
             failed: false,
@@ -62,8 +63,8 @@ impl CarPreview {
     }
 
     #[cfg(test)]
-    pub(super) fn applied_livery_path(&self) -> Option<&str> {
-        self.livery_path.as_deref()
+    pub(super) fn model_path(&self) -> Option<&std::path::Path> {
+        Some(self.asset.as_ref()?.path()?.path())
     }
 
     pub(super) fn show(&self, ui: &mut egui::Ui) {
@@ -112,7 +113,6 @@ pub(crate) fn setup(
         root: None,
         asset: None,
         textures: Vec::new(),
-        livery_path: None,
         scene_ready: false,
         ready: false,
         failed: false,
@@ -146,6 +146,7 @@ pub(crate) fn setup(
         (Vec3::new(-5., 3., -4.), 2_000_000.),
     ] {
         commands.spawn((
+            PreviewLight,
             PointLight {
                 intensity,
                 range: 30.,
@@ -154,6 +155,7 @@ pub(crate) fn setup(
                 ..default()
             },
             Transform::from_translation(position),
+            Visibility::Hidden,
             RenderLayers::layer(LAYER),
         ));
     }
@@ -169,6 +171,7 @@ pub(crate) fn setup(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update(
     mut commands: Commands,
     frontend: Res<Frontend>,
@@ -177,10 +180,19 @@ pub(crate) fn update(
     time: Res<Time>,
     mut preview: ResMut<CarPreview>,
     mut cameras: Query<&mut Camera, With<PreviewCamera>>,
+    mut lights: Query<&mut Visibility, With<PreviewLight>>,
 ) {
     let visible = matches!(session.screen, Screen::Main | Screen::Paused)
         && frontend.tab == Tab::Car
         && frontend.benchmark.child.is_none();
+    let light_vis = if visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for mut light in &mut lights {
+        light.set_if_neq(light_vis);
+    }
     for mut camera in &mut cameras {
         camera.is_active = visible
             && (!preview.ready
@@ -198,8 +210,16 @@ pub(crate) fn update(
         frontend.draft.driver.clone(),
     );
     let retry = preview.failed && time.elapsed_secs_f64() >= preview.retry_at;
+    let model = || {
+        let team = frontend
+            .teams
+            .selection(&frontend.draft.team, &frontend.draft.driver)
+            .ok()
+            .map(|(team, _)| team.id.as_str());
+        crate::assets::model_path(&frontend.draft, team, false)
+    };
     if retry {
-        server.reload(format!("cars/{}/car.glb", frontend.draft.car));
+        server.reload(model());
         for texture in &preview.textures {
             if let Some(path) = server.get_path(texture.id()) {
                 server.reload(path);
@@ -215,9 +235,7 @@ pub(crate) fn update(
         if let Some(root) = preview.root.take() {
             commands.entity(root).despawn();
         }
-        let scene = server.load(
-            GltfAssetLabel::Scene(0).from_asset(format!("cars/{}/car.glb", frontend.draft.car)),
-        );
+        let scene = server.load(GltfAssetLabel::Scene(0).from_asset(model()));
         preview.root = Some(
             commands
                 .spawn((WorldAssetRoot(scene.clone()), Transform::default()))
@@ -229,7 +247,6 @@ pub(crate) fn update(
         preview.ready = false;
         preview.scene_ready = false;
         preview.textures.clear();
-        preview.livery_path = None;
         preview.failed = false;
         preview.retry_at = time.elapsed_secs_f64() + 5.;
     }
@@ -278,10 +295,12 @@ fn ready(
             if let Some(source) = materials.get(&handle.0) {
                 let mut material = source.clone();
                 crate::materials::calibrate(&name.0, &mut material);
-                if let Some((_, compound, team, driver)) =
-                    preview.selected.clone().filter(|(car, ..)| car == "gen22")
+                if let Some((car, compound, team, driver)) = preview
+                    .selected
+                    .clone()
+                    .filter(|(car, ..)| matches!(car.as_str(), "gen22" | "gen26"))
                 {
-                    if name.0 == "tyre" {
+                    if car == "gen22" && name.0 == "tyre" {
                         let texture = server.load(crate::materials::tyre_texture(None, compound));
                         material.base_color_texture = Some(texture.clone());
                         preview.textures.push(texture);
@@ -290,8 +309,8 @@ fn ready(
                         .selection(&team, &driver)
                         .ok()
                         .and_then(|(team, driver)| {
-                            crate::materials::livery_texture(
-                                &frontend.draft.assets,
+                            crate::materials::car_texture(
+                                &frontend.draft,
                                 &crate::teams::Teams::identity(team, driver),
                                 // 2048² is plenty for the preview and keeps a
                                 // paused race plus preview inside 4 GB GPUs.
@@ -300,9 +319,6 @@ fn ready(
                             )
                         })
                     {
-                        if name.0 == "source_paint_main_body_stickers" {
-                            preview.livery_path = Some(path.clone());
-                        }
                         let texture = server.load(path);
                         material.base_color = Color::WHITE;
                         material.base_color_texture = Some(texture.clone());

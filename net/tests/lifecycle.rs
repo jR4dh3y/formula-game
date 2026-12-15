@@ -10,7 +10,7 @@ impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("racecraft-net-test-{}", random_id()));
         std::fs::create_dir_all(root.join("tracks/spa")).unwrap();
-        std::fs::create_dir_all(root.join("cars/rb6")).unwrap();
+        std::fs::create_dir_all(root.join("cars/gen26")).unwrap();
         let points: Vec<_> = (0..64)
             .map(|i| {
                 let a = i as f64 * std::f64::consts::TAU / 64.;
@@ -42,7 +42,7 @@ impl Fixture {
         bytes.extend([0u8; 2]);
         std::fs::write(root.join("tracks/spa/collision.bin"), bytes).unwrap();
         std::fs::write(
-            root.join("cars/rb6/car.json"),
+            root.join("cars/gen26/car.json"),
             include_bytes!("fixtures/car.json"),
         )
         .unwrap();
@@ -648,7 +648,7 @@ fn owner_rules_commands_results_return_and_host_loss() {
 fn mismatched_assets_are_rejected_before_admission_and_silence_times_out() {
     let fixture = Fixture::new();
     let wrong = Fixture::new();
-    let file = wrong.0.join("cars/rb6/car.json");
+    let file = wrong.0.join("cars/gen26/car.json");
     let mut bytes = std::fs::read(&file).unwrap();
     bytes.push(b' ');
     std::fs::write(file, bytes).unwrap();
@@ -747,16 +747,16 @@ fn snapshots_restore_ai_decisions_and_cached_plans_for_a_mixed_grid() {
 }
 
 #[test]
-fn gen22_assigns_distinct_stock_driver_identities_and_rejects_duplicates() {
+fn gen26_assigns_distinct_stock_driver_identities_and_rejects_duplicates() {
     let fixture = Fixture::new();
-    std::fs::create_dir_all(fixture.0.join("cars/gen22")).unwrap();
+    std::fs::create_dir_all(fixture.0.join("cars/gen26")).unwrap();
     let data = serde_json::json!({"teams":[{"id":"red_bull","drivers":[{"id":"verstappen"},{"id":"perez"}]},{"id":"ferrari","drivers":[{"id":"leclerc"}]}]});
     std::fs::write(
-        fixture.0.join("cars/gen22/teams.json"),
+        fixture.0.join("cars/gen26/teams.json"),
         serde_json::to_vec(&data).unwrap(),
     )
     .unwrap();
-    let first = select_identity(&fixture.0, "gen22", None, &[])
+    let first = select_identity(&fixture.0, "gen26", None, &[])
         .unwrap()
         .unwrap();
     let players = vec![Player {
@@ -767,14 +767,14 @@ fn gen22_assigns_distinct_stock_driver_identities_and_rejects_duplicates() {
         identity: Some(first.clone()),
         assists: Assists::default(),
     }];
-    let second = select_identity(&fixture.0, "gen22", None, &players)
+    let second = select_identity(&fixture.0, "gen26", None, &players)
         .unwrap()
         .unwrap();
     assert_ne!(first, second);
-    assert!(select_identity(&fixture.0, "gen22", Some(first), &players).is_err());
+    assert!(select_identity(&fixture.0, "gen26", Some(first), &players).is_err());
     assert!(select_identity(
         &fixture.0,
-        "gen22",
+        "gen26",
         Some(DriverIdentity {
             team: "no_team".into(),
             driver: "no_driver".into()
@@ -1100,7 +1100,7 @@ fn websocket_rejects_oversized_frames_and_mismatched_assets() {
     assert!(raw.read().is_err(), "oversized frame must close the socket");
     pump(&mut server, &mut [], &mut [], &fixture.0, 20);
     assert!(server.lobby.players.is_empty());
-    let car = fixture.0.join("cars/rb6/car.json");
+    let car = fixture.0.join("cars/gen26/car.json");
     let mut data = std::fs::read(&car).unwrap();
     data.push(b' ');
     std::fs::write(car, data).unwrap();
