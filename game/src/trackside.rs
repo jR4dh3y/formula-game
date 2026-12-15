@@ -171,15 +171,23 @@ pub fn update(
             }
         }
     }
-    if session.paused {
-        return;
-    }
-    let dt = time.delta_secs();
+    let dt = if session.paused {
+        0.
+    } else {
+        time.delta_secs()
+    };
     for mut scene in &mut scenes {
         let prev = scene.elapsed;
         scene.elapsed += dt;
         let elapsed = scene.elapsed;
         for handle in scene.materials.values() {
+            if session.paused
+                && trackside_materials
+                    .get(handle)
+                    .is_some_and(|m| m.extension.params.y == elapsed)
+            {
+                continue;
+            }
             if let Some(mut mat) = trackside_materials.get_mut(handle) {
                 mat.extension.params.x = elapsed;
                 mat.extension.params.y = prev;

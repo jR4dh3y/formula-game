@@ -131,6 +131,7 @@ pub struct Race {
     /// Where 2026 active aero may run in straight mode; empty without it.
     pub straight_zones: Vec<drs::Zone>,
     ai_power: f64,
+    ai_style: crate::ai::AiStyle,
     order: Vec<usize>,
     finish_order: Vec<usize>,
     rng: Rng,
@@ -202,6 +203,7 @@ impl Race {
         Self {
             straight_zones,
             ai_power: 1.,
+            ai_style: Default::default(),
             drs_zones,
             track,
             entrants,
@@ -231,6 +233,7 @@ impl Race {
 
     /// How every computer driver in the field races.
     pub fn set_ai_style(&mut self, style: crate::ai::AiStyle) {
+        self.ai_style = style;
         let track = self.track.clone();
         for entrant in &mut self.entrants {
             if let Driver::Ai(driver) = &mut entrant.driver {
@@ -1122,7 +1125,11 @@ mod tests {
     #[test]
     fn ai_takeover_preserves_automatic_gears_and_uses_ai_stability_profile() {
         let mut race = Race::new(Arc::new(oval_track()), field(1, 0), 1, 5);
+        race.set_ai_style(crate::ai::AiStyle::F1ce);
         race.ai_takeover(0);
+        assert!(
+            matches!(&race.entrants[0].driver, Driver::Ai(driver) if driver.style() == crate::ai::AiStyle::F1ce)
+        );
         assert!(race.entrants[0].car.assists.automatic_gears);
         assert!(race.entrants[0].car.assists.auto_drs);
         assert!(race.entrants[0].car.assists.stability < 0.5);
@@ -2182,7 +2189,7 @@ impl Race {
             e.car.assists.automatic_gears = true;
             e.car.assists.stability = AI_STABILITY;
             e.car.assists.auto_drs = true;
-            e.driver = Driver::Ai(Box::new(AiDriver::new(
+            let mut driver = AiDriver::new(
                 DriverProfile {
                     pace: 0.95,
                     aggression: 0.5,
@@ -2191,7 +2198,9 @@ impl Race {
                 &e.car,
                 &self.track,
                 slot as u64 + 1,
-            )));
+            );
+            driver.set_style(self.ai_style, &e.car, &self.track);
+            e.driver = Driver::Ai(Box::new(driver));
         }
     }
 }

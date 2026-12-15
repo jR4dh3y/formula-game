@@ -82,7 +82,7 @@ Install Rust 1.97.1 or newer and your platform's Bevy build dependencies. On Lin
 cargo run --release -p f1-the-game -- --assets /path/to/assets --auto-gears
 ```
 
-The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP with the following paths, pinned by the repository variables `SPA_GEN26_ARCHIVE_URL` and `SPA_GEN26_ARCHIVE_SHA256`.
+The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP from the repository variable `SPA_GEN26_ARCHIVE_URL`. Create it with `python tools/package/pack_release_assets.py assets spa-gen26.zip`. Commit the printed SHA-256 as `ASSET_ARCHIVE_SHA256` in `.github/workflows/release.yml` when updating the assets. The ZIP contains these paths.
 
 ```text
 assets/
@@ -123,7 +123,7 @@ card that a desktop is also using. Motion blur stops at depth boundaries to keep
 tyres and suspension separate from passing kerbs and grass. It scales with speed and
 remains individually adjustable on every preset.
 
-Graphics → Asphalt detail, Daylight balance, Camera motion and Surface effects can
+Graphics → Asphalt detail, Light & reflections, Camera motion and Smoke & sparks can
 be toggled separately. Camera → Chase dynamics controls speed pullback, FOV expansion,
 load sway and corner lead, saved per car. Vibration stays separately adjustable.
 Sparks use high-speed kerb load or suspension/ground lag as a compression proxy;
@@ -140,7 +140,7 @@ Both HUD layouts and wheel dashboards average telemetry on physics ticks. Speed 
 
 **Driver assists** has Beginner, Balanced and Unassisted presets. Beginner is the default, including automatic gears. Steering assistance works in two stages. Up to 50% it steadies the wheel and limits steering lock with speed, and you do all the steering; Balanced sits at 50%. Above 50% it also guides the car along the racing line when you release steering; strong manual steering overrides it. Corner braking anticipates bends and reduces a held accelerator only while adding brake pressure. It preserves your throttle input when it is not braking, including when pulling alongside another car. ABS, traction and stability are separate controls. When steering and stability are both at least 50%, a grip-based turn-in limit also prevents yaw overshoot; this limit switches on fully rather than blending with the slider. Beginner and Balanced engage it; Unassisted does not. Opposite lock remains available to catch slides. Above 50% stability, near-limit steering on racing surfaces builds low-speed yaw more gradually while retaining full steady cornering grip. At those settings, aided steering returns and countersteers faster than it turns in, reducing the delay when releasing the wheel or catching a slide. A centred gamepad stick releases its command immediately; keyboard steering retains its return ramp. You still control acceleration. The coloured racing line previews corner speed, and STEER / BRAKE indicators light up during interventions. Pause-menu changes apply immediately. Unassisted disables all aids and automatic shifting.
 
-Aids and per-car camera positions persist in `$XDG_CONFIG_HOME/f1-racecraft/preferences.json` (or `~/.config/f1-racecraft/preferences.json`). `F1_SETTINGS` overrides the file. Explicit CLI aid settings override saved aids; `--quick-race` and capture runs use their CLI configuration without reading or writing preferences. Start new race replaces the current session; Resume race keeps it.
+Aids and per-car camera positions persist in `$XDG_CONFIG_HOME/f1-racecraft/preferences.json` (or `~/.config/f1-racecraft/preferences.json`). `F1_SETTINGS` overrides the file. Explicit CLI aid settings override saved aids; `--quick-race` and capture runs use their CLI configuration without reading or writing preferences. Restart race replaces the current session; Resume race keeps it.
 
 ## Performance
 

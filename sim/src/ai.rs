@@ -965,8 +965,10 @@ impl AiDriver {
             && battery.lap_harvest < battery.recovery_limit(spec)
             && battery.charge(spec) < threshold + if harvesting { 0.10 } else { 0. }
             && !rivals.iter().any(|r| r.gap.abs() < 35.);
-        input.harvest = save != harvesting;
-        input.drs = !input.harvest
+        // Release the momentary switch before a second toggle, even if the
+        // driver changes strategy on the very next tick.
+        input.harvest = save != harvesting && !battery.harvest_held();
+        input.drs = !harvesting
             && !save
             && !battery.overtake_ready(car.drs.available)
             && boost != (battery.mode == DeployMode::Boost);
@@ -1693,6 +1695,44 @@ mod tests {
             mistakes += usize::from(late > 0.);
         }
         assert!((1..100).contains(&mistakes));
+    }
+
+    #[test]
+    fn immediate_change_of_strategy_releases_then_exits_harvest() {
+        let track = oval_track();
+        let (driver, mut car) = driver_and_car(&track);
+        car.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        car.velocity = car.forward() * 70.;
+        car.battery.energy = 0.6e6;
+        for (throttle, pressed) in [(1., true), (0., false), (0., true)] {
+            let input = driver.energy_input(
+                &car,
+                &track,
+                &[],
+                None,
+                CarInput {
+                    throttle,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(input.harvest, pressed);
+            car.battery.update(
+                car.spec.hybrid.as_ref().unwrap(),
+                &crate::hybrid::BatteryTick {
+                    button: input.drs,
+                    harvest_button: input.harvest,
+                    overtake_available: false,
+                    auto_overtake: false,
+                    throttle,
+                    brake: 0.,
+                    speed: 70.,
+                    reduced_power: false,
+                    drive_power: 390_000.,
+                    dt: 1. / 360.,
+                },
+            );
+        }
+        assert_eq!(car.battery.mode, crate::hybrid::DeployMode::Normal);
     }
 
     #[test]

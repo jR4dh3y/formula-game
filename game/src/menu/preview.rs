@@ -78,6 +78,11 @@ fn prepare(
             .round()
             .as_uvec2();
     }
+    // Keep the frozen frame and its live counterpart at the same resolution
+    // until Undo or a row change ends this comparison.
+    if enabled && menu.preview.baseline.is_some() && targets.images.is_some() {
+        size = targets.size;
+    }
     if size != targets.size {
         if let Some(old) = targets.images.take() {
             for image in old {
@@ -202,11 +207,20 @@ mod tests {
         app.update();
         let second = active(&app).unwrap();
         assert_ne!(first, second);
+        let baseline = app.world().resource::<Frontend>().video;
+        app.world_mut().resource_mut::<Frontend>().preview.baseline = Some(baseline);
         app.world_mut()
             .get_mut::<Window>(window)
             .unwrap()
             .resolution
             .set_physical_resolution(640, 480);
+        app.update();
+        assert_eq!(active(&app), Some(second));
+        assert_eq!(
+            app.world().resource::<Frontend>().preview.baseline,
+            Some(baseline)
+        );
+        app.world_mut().resource_mut::<Frontend>().preview.baseline = None;
         app.update();
         let resized = active(&app).unwrap();
         assert_ne!(second, resized);

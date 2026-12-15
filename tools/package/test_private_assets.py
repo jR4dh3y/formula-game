@@ -29,6 +29,15 @@ class PrivateAssetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 standard_tracks(assets)
 
+    def test_nested_team_blocks_recursive_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            car = Path(tmp) / "assets/cars/gen26"
+            team = car / "teams/ferrari"
+            team.mkdir(parents=True)
+            (team / "PRIVATE").touch()
+            with self.assertRaises(ValueError):
+                refuse_private(car)
+
     def test_unmarked_track_is_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             track = Path(tmp) / "assets" / "tracks" / "spa"

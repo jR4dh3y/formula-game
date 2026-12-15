@@ -408,7 +408,10 @@ pub fn attach(
                     }
                 }
                 if rest.is_empty() {
-                    commands.entity(entity).insert(Visibility::Hidden);
+                    commands
+                        .entity(entity)
+                        .remove::<crate::assets::CockpitInterior>()
+                        .insert(Visibility::Hidden);
                     continue;
                 }
                 let mut rest_mesh = source;

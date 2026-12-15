@@ -334,6 +334,18 @@ impl Hud {
                 base + 4,
                 base + 5,
             ]);
+            // Feather the outside of each convex bar within the same mesh.
+            let fringe = 0.5 / self.painter.ctx().pixels_per_point();
+            for i in 0..6 {
+                let a = (pts[i] - pts[(i + 5) % 6]).normalized();
+                let b = (pts[(i + 1) % 6] - pts[i]).normalized();
+                let normal = (a + b).normalized().rot90();
+                bars.colored_vertex(pts[i] + normal * fringe, Color32::TRANSPARENT);
+                let j = base + i as u32;
+                let k = base + ((i + 1) % 6) as u32;
+                bars.indices
+                    .extend_from_slice(&[j, j + 6, k + 6, j, k + 6, k]);
+            }
         };
         for ch in text.chars() {
             let mask = segment_mask(ch);

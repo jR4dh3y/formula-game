@@ -935,7 +935,6 @@ fn menu_probe(
 fn rendered_game_flows() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS to generated assets");
     let size = std::env::var("F1_TEST_SIZE").unwrap_or_else(|_| "1280x720".into());
-    // F1_TEST_CAR=gen22 runs the same flow with the modern car's live wheel LCD.
     let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
     let options = Options::parse(
         [
@@ -1016,7 +1015,7 @@ fn probe_assertions(
     wheels: Query<&assets::WheelVisual>,
     steering_wheels: Query<(&assets::SteeringWheelVisual, &Transform)>,
     rig_parts: Query<(&assets::RigPart, &Transform)>,
-    drivers: Query<&bevy::mesh::morph::MorphWeights, With<assets::DriverMorph>>,
+    drivers: Query<(&assets::DriverMorph, &bevy::mesh::morph::MorphWeights)>,
     paddles: Query<(), With<assets::Paddle>>,
     bodies: Query<&assets::CarVisual>,
     meshes: Query<&Mesh3d>,
@@ -1073,25 +1072,24 @@ fn probe_assertions(
                         .count()
                     >= 1
             );
-            let has_distant_lod = session.identities.iter().any(Option::is_some)
-                && std::path::Path::new(&std::env::var("F1_TEST_ASSETS").unwrap())
-                    .join("cars/gen22/car_lod2.glb")
-                    .is_file();
-            let has_shadow_proxy = session.identities.iter().any(Option::is_some);
-            let visual_count = session.race.entrants.len()
-                + usize::from(has_shadow_proxy)
-                + if has_distant_lod {
-                    2 * (session.race.entrants.len() - 1)
-                } else {
-                    0
-                };
-            assert_eq!(wheels.iter().count(), visual_count * 4);
+            // GEN26 builds shadow geometry directly from each entrant's mesh.
+            // The proxy has no additional wheel rig.
+            assert_eq!(wheels.iter().count(), session.race.entrants.len() * 4);
             assert_eq!(bodies.iter().count(), session.race.entrants.len());
             if !session.rig.driver_poses.is_empty() {
-                // Exercise the real GLB loader and scene tagging for both LODs.
-                assert_eq!(drivers.iter().count(), 2);
+                // Opponents can use different teams and driver morph layouts.
+                let player = drivers
+                    .iter()
+                    .filter(|(driver, _)| driver.0 == session.player);
+                assert_eq!(
+                    drivers
+                        .iter()
+                        .filter(|(driver, _)| driver.0 == session.player)
+                        .count(),
+                    2
+                );
                 assert_eq!(paddles.iter().count(), 2);
-                for weights in &drivers {
+                for (_, weights) in player {
                     assert_eq!(
                         weights.weights().len(),
                         session.rig.driver_poses.len()

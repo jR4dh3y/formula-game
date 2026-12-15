@@ -166,6 +166,10 @@ pub(crate) struct BatteryTick {
 }
 
 impl Battery {
+    pub(crate) fn harvest_held(&self) -> bool {
+        self.harvest_button
+    }
+
     pub(crate) fn recover(&mut self) {
         self.mode = DeployMode::Normal;
         self.boost_limit = 0.;

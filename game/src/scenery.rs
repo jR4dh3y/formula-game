@@ -81,7 +81,7 @@ pub type FoliageMaterial = ExtendedMaterial<StandardMaterial, PrepassedFoliage>;
 /// updates `diffuse_transmission` live.
 #[derive(Resource, Default)]
 pub struct FoliageMaterials {
-    canopy: Vec<Handle<FoliageMaterial>>,
+    canopy: Vec<AssetId<FoliageMaterial>>,
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,17 +137,20 @@ fn warm_scenery_pipelines(
         &Mesh3d,
         &MeshMaterial3d<FoliageMaterial>,
         Option<&CompressedScenery>,
+        Option<&VisibilityRange>,
     )>,
     trackside: Query<(
         &Mesh3d,
         &MeshMaterial3d<TracksideMaterial>,
         Option<&CompressedScenery>,
+        Option<&VisibilityRange>,
     )>,
     standard: Query<
         (
             &Mesh3d,
             &MeshMaterial3d<StandardMaterial>,
             Option<&CompressedScenery>,
+            Option<&VisibilityRange>,
         ),
         Without<RenderLayers>,
     >,
@@ -172,29 +175,48 @@ fn warm_scenery_pipelines(
     let point = (eye + (target - eye).normalize_or_zero() * 2.0).as_vec3();
     if !state.spawned {
         state.spawned = true;
-        let sample = || {
+        let sample = |fading: bool| {
+            // Exercise the dithered pipeline at two metres even for distant
+            // trees. The original distance band would cull these samples.
+            let range = if fading {
+                VisibilityRange {
+                    start_margin: 0.0..1.0,
+                    end_margin: 3.0..4.0,
+                    use_aabb: false,
+                }
+            } else {
+                VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: f32::MAX..f32::MAX,
+                    use_aabb: false,
+                }
+            };
             (
                 SceneryWarmup,
-                Transform::from_translation(point).with_scale(Vec3::splat(0.0001)),
+                range,
+                Transform::from_translation(point).with_scale(Vec3::splat(1e-8)),
                 NoFrustumCulling,
             )
         };
         let mut seen_foliage = HashSet::new();
-        for (mesh, mat, layout) in &foliage {
-            if seen_foliage.insert((mat.0.id(), layout.copied())) {
-                commands.spawn((sample(), mesh.clone(), mat.clone()));
+        for (mesh, mat, layout, range) in &foliage {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_foliage.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone()));
             }
         }
         let mut seen_trackside = HashSet::new();
-        for (mesh, mat, layout) in &trackside {
-            if seen_trackside.insert((mat.0.id(), layout.copied())) {
-                commands.spawn((sample(), mesh.clone(), mat.clone(), MeshTag::new(0)));
+        for (mesh, mat, layout, range) in &trackside {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_trackside.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone(), MeshTag::new(0)));
             }
         }
         let mut seen_std = HashSet::new();
-        for (mesh, mat, layout) in &standard {
-            if seen_std.insert((mat.0.id(), layout.copied())) {
-                commands.spawn((sample(), mesh.clone(), mat.clone()));
+        for (mesh, mat, layout, range) in &standard {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_std.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone()));
             }
         }
     }
@@ -210,7 +232,7 @@ fn sync_foliage_detail(
     mut materials: ResMut<Assets<FoliageMaterial>>,
     mut applied: Local<Option<bool>>,
 ) {
-    registry.canopy.retain(|h| materials.contains(h));
+    registry.canopy.retain(|h| materials.contains(*h));
     let enabled = frontend.video.surface_detail;
     if *applied == Some(enabled) {
         return;
@@ -218,7 +240,7 @@ fn sync_foliage_detail(
     *applied = Some(enabled);
     let transmission = if enabled { 0.13 } else { 0.0 };
     for handle in &registry.canopy {
-        if let Some(mut mat) = materials.get_mut(handle) {
+        if let Some(mut mat) = materials.get_mut(*handle) {
             mat.base.diffuse_transmission = transmission;
         }
     }
@@ -710,7 +732,7 @@ pub fn build_track(
             extension: PrepassedFoliage {},
         });
         if is_canopy {
-            foliage_registry.canopy.push(handle.clone());
+            foliage_registry.canopy.push(handle.id());
         }
         foliage_mat_cache.insert(key, handle.clone());
         Some(handle)

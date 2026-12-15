@@ -61,6 +61,7 @@ impl Options {
   --join ADDRESS      join IP:PORT or wss://server.onrender.com
   --name NAME         unique lobby driver name
   --ai-cars N         AI cars in a hosted room, 0-15 (default: 0)
+  --ai-style f1ce|racecraft   Classic (f1ce, default) or Racecraft AI
   --ai-power 0.50-1.00   AI engine power multiplier (default: 1.00)
   --test-driver       drive this online client with a scripted controller
   --test-lobby N      automatically ready/start once N test clients join

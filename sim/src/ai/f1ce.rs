@@ -503,9 +503,8 @@ pub fn drive(
 
 /// Usable lateral band given the road edges (relative to the line).
 fn usable(lo: f64, hi: f64, edge: f64) -> (f64, f64) {
-    let lo = (lo + edge).min(-0.01);
-    let hi = (hi - edge).max(0.01);
-    (lo, hi)
+    let clearance = edge.min((hi - lo) * 0.5);
+    (lo + clearance, hi - clearance)
 }
 
 fn obstacle(rival: &Rival, line_here: f64, width: f64, margin: f64) -> (f64, f64, f64) {
@@ -530,7 +529,13 @@ fn target_speed(
     let count = plan.speed.len();
     let spacing = track.length / count as f64;
     let here = track.station_at(s);
-    let lane = |index: usize| corner_speed(plan.speed[index % count], skill, scale);
+    // Account for the lost front load before choosing the braking point,
+    // including bends that are flat out in clean air.
+    let dirty = car.aero.dirty_air();
+    let lane = |index: usize| {
+        let limit = corner_speed(plan.speed[index % count], skill, scale);
+        limit * (1.0 - dirty * super::front_downforce_share(car, limit)).sqrt()
+    };
     let s1 = lane(here);
     let v = v.max(0.0);
     let accel = car_accel(car).clamp(0.0, MAX_LEAD_ACCEL);
@@ -605,7 +610,7 @@ fn car_brake_decel(car: &Car, speed: f64) -> f64 {
 
 /// Forward acceleration of the car, m/s².
 fn car_accel(car: &Car) -> f64 {
-    car.acceleration.dot(car.forward())
+    car.acceleration.x
 }
 
 /// Throttle and brake for a target speed.
@@ -672,33 +677,18 @@ impl Corridor {
                 }
             }
         };
+        if hi <= self.lo || lo >= self.hi {
+            return;
+        }
+        // Keep the two outside routes independently of the centre route.
+        clip(&mut self.below, true);
+        clip(&mut self.above, false);
         if hi < 0.0 {
-            // Entirely below the line: raises every gap's floor.
-            for gap in [&mut self.below, &mut self.line, &mut self.above] {
-                clip(gap, false);
-            }
+            clip(&mut self.line, false);
         } else if lo > 0.0 {
-            for gap in [&mut self.below, &mut self.line, &mut self.above] {
-                clip(gap, true);
-            }
+            clip(&mut self.line, true);
         } else {
-            // Straddles the line: no line gap; split the rest.
             self.line = None;
-            clip(&mut self.below, true);
-            clip(&mut self.above, false);
-        }
-        // "Below" and "above" are the extremes of the free space.
-        if let Some(below) = &mut self.below {
-            below.hi = below.hi.min(lo);
-            if below.hi <= below.lo {
-                self.below = None;
-            }
-        }
-        if let Some(above) = &mut self.above {
-            above.lo = above.lo.max(hi);
-            if above.hi <= above.lo {
-                self.above = None;
-            }
         }
     }
 
@@ -751,6 +741,21 @@ impl Corridor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_clearance_and_outer_routes_survive_off_line_traffic() {
+        assert!(usable(-11., 1., 1.4).1 < -0.39);
+        assert!(usable(-1., 11., 1.4).0 > 0.39);
+        let mut corridor = Corridor::new(-7., 7.);
+        corridor.subtract(-4., -2.);
+        corridor.subtract(2., 4.);
+        assert_eq!(corridor.below.unwrap().hi, -4.);
+        assert_eq!(corridor.above.unwrap().lo, 4.);
+        assert_eq!(
+            (corridor.line.unwrap().lo, corridor.line.unwrap().hi),
+            (-2., 2.)
+        );
+    }
 
     #[test]
     fn straddling_car_splits_road_into_two_gaps() {
