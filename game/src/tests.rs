@@ -1015,7 +1015,11 @@ fn probe_assertions(
     wheels: Query<&assets::WheelVisual>,
     steering_wheels: Query<(&assets::SteeringWheelVisual, &Transform)>,
     rig_parts: Query<(&assets::RigPart, &Transform)>,
-    drivers: Query<(&assets::DriverMorph, &bevy::mesh::morph::MorphWeights)>,
+    drivers: Query<(
+        &assets::DriverMorph,
+        &Name,
+        &bevy::mesh::morph::MorphWeights,
+    )>,
     paddles: Query<(), With<assets::Paddle>>,
     bodies: Query<&assets::CarVisual>,
     meshes: Query<&Mesh3d>,
@@ -1080,19 +1084,27 @@ fn probe_assertions(
                 // Opponents can use different teams and driver morph layouts.
                 let player: Vec<_> = drivers
                     .iter()
-                    .filter(|(driver, _)| driver.0 == session.player)
+                    .filter(|(driver, _, _)| driver.0 == session.player)
                     .collect();
                 assert_eq!(player.len(), 2);
                 // GEN26 has no separate hinged paddle nodes.
                 let rig = &session.rig.paddles;
                 let expected = usize::from(rig.up_angle != 0.) + usize::from(rig.down_angle != 0.);
                 assert_eq!(paddles.iter().count(), expected);
-                for (_, weights) in player {
+                for (_, name, weights) in player {
+                    // GEN26's suit carries two rigid grip bases. Its helmet
+                    // retains the three shift and DRS channels from the bake.
+                    let extra = match (session.rig.rigid_grips, name.as_str()) {
+                        (true, "driver") => 2,
+                        (true, "helmet") => 3,
+                        _ => {
+                            session.rig.driver_shift_poses.len()
+                                + usize::from(session.rig.driver_drs_pose.is_some())
+                        }
+                    };
                     assert_eq!(
                         weights.weights().len(),
-                        session.rig.driver_poses.len()
-                            + session.rig.driver_shift_poses.len()
-                            + usize::from(session.rig.driver_drs_pose.is_some())
+                        session.rig.driver_poses.len() + extra
                     );
                 }
             }
