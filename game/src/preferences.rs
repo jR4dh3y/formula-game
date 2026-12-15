@@ -24,6 +24,8 @@ pub struct Preferences {
     pub ai_power: f64,
     #[serde(default = "classic_ai")]
     pub ai_style: racecraft_sim::AiStyle,
+    #[serde(default)]
+    pub engine_only: bool,
     pub camera: Mode,
     pub views: BTreeMap<String, Tuning>,
     #[serde(default)]
@@ -63,6 +65,7 @@ impl Preferences {
             racing_line: options.assist_level > 0.,
             ai_power: options.ai_power,
             ai_style: options.ai_style,
+            engine_only: options.engine_only,
             camera: options.camera,
             views: racecraft_sim::CarSpec::ERAS
                 .iter()
@@ -207,6 +210,7 @@ impl Store {
         if options.ai_power_explicit {
             prefs.ai_power = options.ai_power;
         }
+        prefs.engine_only |= options.engine_only;
         if options.ai_style_explicit {
             prefs.ai_style = options.ai_style;
         }
@@ -391,6 +395,7 @@ mod tests {
         prefs.team = "ferrari".into();
         prefs.driver = "leclerc".into();
         prefs.corner_braking = 0.35;
+        prefs.engine_only = true;
         prefs.aids.automatic_gears = false;
         prefs.views.get_mut("gen22").unwrap().cockpit.height = 1.12;
         prefs.audio.engine = crate::audio::EngineChoice::V12;

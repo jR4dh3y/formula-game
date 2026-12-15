@@ -185,11 +185,11 @@ impl Race {
             })
             .collect();
         let order = (0..entrants.len()).collect();
-        // 2026 cars earn overtake mode in the zones DRS would use.
-        let drs_zones = if entrants
-            .iter()
-            .any(|e| e.car.spec.aero.has_drs() || e.car.spec.hybrid.is_some())
-        {
+        // Retain inferred zones for older cars and circuits without FIA data.
+        let drs_zones = if entrants.iter().any(|e| {
+            e.car.spec.aero.has_drs()
+                || e.car.spec.hybrid.is_some() && crate::hybrid::spa_metres(&track, 0.).is_none()
+        }) {
             drs::zones(&track)
         } else {
             Vec::new()
@@ -305,20 +305,59 @@ impl Race {
         self.update_timing();
     }
 
-    /// Earns DRS at each detection point (within [`drs::GAP`] of the car ahead,
-    /// from lap [`drs::ENABLED_AFTER_LAPS`] + 1) and opens it inside the zone.
+    /// Official Spa Overtake timing is independent of classic DRS and active aero.
     fn update_drs(&mut self, dt: f64) {
         let racing = matches!(self.phase, Phase::Racing | Phase::Finishing);
-        let gaps: Vec<Option<f64>> = (0..self.entrants.len())
-            .map(|index| self.physical_gap_ahead(index))
-            .collect();
+        let spa = crate::hybrid::spa_metres(&self.track, 0.).is_some();
+        if spa && racing && self.entrants.iter().any(|e| e.car.spec.hybrid.is_some()) {
+            for e in &mut self.entrants {
+                if e.car.spec.hybrid.is_none()
+                    || e.timing.distance <= 0.
+                    || e.timing.finish_time.is_some()
+                {
+                    continue;
+                }
+                let metres =
+                    crate::hybrid::spa_metres(&self.track, e.car.track_position.s).unwrap();
+                e.drs.spa_crossing(metres, self.time, dt);
+            }
+            // Include rivals crossing on the same tick, regardless of grid order.
+            for i in 0..self.entrants.len() {
+                let Some(now) = self.entrants[i].drs.detection_time else {
+                    continue;
+                };
+                if now < self.time - dt {
+                    continue;
+                }
+                let gap = self
+                    .entrants
+                    .iter()
+                    .filter_map(|e| e.drs.detection_time)
+                    .filter(|&t| t < now)
+                    .map(|t| now - t)
+                    .fold(f64::INFINITY, f64::min);
+                let tracker = &mut self.entrants[i].drs;
+                tracker.pending = gap < drs::GAP || (gap == drs::GAP && tracker.active);
+            }
+        }
+        let gaps: Vec<Option<f64>> = if self.drs_zones.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.entrants.len())
+                .map(|index| self.physical_gap_ahead(index))
+                .collect()
+        };
         for (index, entrant) in self.entrants.iter_mut().enumerate() {
             let timing = &entrant.timing;
             let qualifies = || {
                 racing
                     && timing.finish_time.is_none()
                     && timing.laps_completed >= drs::ENABLED_AFTER_LAPS
-                    && gaps[index].is_some_and(|gap| gap <= drs::GAP)
+                    && gaps
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|gap| gap <= drs::GAP)
             };
             // Judge the zone where the car will be after this tick, so the
             // flap starts closing on the tick that crosses the zone's end
@@ -326,9 +365,13 @@ impl Race {
             let s = self
                 .track
                 .wrap(entrant.car.track_position.s + entrant.car.forward_speed().max(0.0) * dt);
-            let open = entrant
-                .drs
-                .update(&self.track, &self.drs_zones, s, qualifies);
+            let open = if spa && entrant.car.spec.hybrid.is_some() {
+                entrant.drs.active
+            } else {
+                entrant
+                    .drs
+                    .update(&self.track, &self.drs_zones, s, qualifies)
+            };
             let anywhere = entrant.car.assists.drs_anywhere;
             let spec = &entrant.car.spec;
             entrant.car.drs.available = (open || anywhere)
@@ -884,6 +927,41 @@ mod tests {
     }
 
     #[test]
+    fn spa_overtake_uses_crossing_times_and_survives_the_finish_line() {
+        let mut track = oval_track();
+        track.name = "Spa-Francorchamps".into();
+        let mut configs = field(2, 0);
+        for e in &mut configs {
+            e.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        }
+        let mut race = Race::new(Arc::new(track), configs, 3, 11);
+        race.phase = Phase::Racing;
+        let mut step = |time: f64, positions: [f64; 2]| {
+            race.time = time;
+            for (e, m) in race.entrants.iter_mut().zip(positions) {
+                e.timing.distance = m;
+                e.car.track_position.s = m * race.track.length / 7004.;
+            }
+            race.update_drs(0.01);
+            [
+                race.entrants[0].car.drs.available,
+                race.entrants[1].car.drs.available,
+            ]
+        };
+        step(1., [6740., 6744.]);
+        step(1.01, [6741., 6746.]);
+        assert_eq!(step(1.8, [6746., 6750.]), [false, false]);
+        step(3., [6884., 6886.]);
+        assert_eq!(step(3.01, [6886., 6890.]), [true, false]);
+        assert_eq!(step(6., [1., 8.]), [true, false]);
+        step(90., [6744., 6744.]);
+        step(91., [6744., 6746.]);
+        step(92.2, [6746., 6750.]);
+        step(95., [6884., 6890.]);
+        assert_eq!(step(95.01, [6886., 6892.]), [false, false]);
+    }
+
+    #[test]
     fn hybrid_recovery_preserves_energy_and_lap_budget() {
         let mut configs = field(1, 0);
         configs[0].spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
@@ -891,13 +969,13 @@ mod tests {
         let battery = &mut race.entrants[0].car.battery;
         battery.energy = 1e6;
         battery.lap_harvest = 2e6;
-        battery.bonus = 4e5;
+        battery.overtake_active = true;
         battery.mode = crate::hybrid::DeployMode::Overtake;
         race.recover(0);
         let battery = &race.entrants[0].car.battery;
         assert_eq!(battery.energy, 1e6);
         assert_eq!(battery.lap_harvest, 2e6);
-        assert_eq!(battery.bonus, 0.0);
+        assert!(!battery.overtake_active);
         assert_eq!(battery.mode, crate::hybrid::DeployMode::Normal);
     }
 

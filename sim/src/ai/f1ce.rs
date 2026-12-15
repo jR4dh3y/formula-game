@@ -239,6 +239,7 @@ impl Gap {
 
 /// Everything the controller needs from the driver's lap plan.
 pub struct Plan<'a> {
+    pub late: f64,
     /// Speed per station along the racing line, with the car's real limits.
     pub speed: &'a [f64],
     /// Speed limit for driving `deviation` metres off the racing line from
@@ -549,7 +550,7 @@ fn target_speed(
         let need = lead + (v * v - s2 * s2) / (2.0 * decel);
         let margin =
             ((s1 - s2) * MARGIN_PER_DROP / scale).clamp(0.0, 1.0) * skill.margin * MARGIN_SCALE;
-        if distance - margin < need {
+        if distance + plan.late - margin < need {
             target = target.min(s2);
         }
     }

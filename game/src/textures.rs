@@ -14,33 +14,41 @@ use bevy::{
 #[derive(Resource, Default)]
 pub struct TextureDetail(pub u32);
 
-/// Bevy 0.20 ignores normalTexture.scale; retain it while its glTF loader has the metadata.
+/// Capture material metadata while glTF texture indices can still be
+/// associated with image handles. Bevy ignores normalTexture.scale.
+#[derive(Clone, Copy)]
+enum TextureHint {
+    NormalScale(f32),
+    AlphaCutoff(f32),
+    TyreAlbedo,
+}
+
 #[derive(Resource, Default, Clone)]
-pub struct NormalScales(
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<AssetId<Image>, f32>>>,
+pub struct TextureHints(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<AssetId<Image>, TextureHint>>>,
 );
 
 #[derive(Clone, Default)]
-struct NormalScaleLoader {
-    pending: NormalScales,
-    scales: std::collections::HashMap<usize, f32>,
+struct TextureHintLoader {
+    pending: TextureHints,
+    hints: std::collections::HashMap<usize, TextureHint>,
 }
 
-pub fn register_normal_scales(app: &mut App) {
+pub fn register_texture_hints(app: &mut App) {
     use bevy::gltf::extensions::GltfExtensionHandlers;
-    let pending = NormalScales::default();
+    let pending = TextureHints::default();
     app.world_mut()
         .resource_mut::<GltfExtensionHandlers>()
         .0
         .write_blocking()
-        .push(Box::new(NormalScaleLoader {
+        .push(Box::new(TextureHintLoader {
             pending: pending.clone(),
             ..default()
         }));
     app.insert_resource(pending);
 }
 
-impl bevy::gltf::extensions::GltfExtensionHandler for NormalScaleLoader {
+impl bevy::gltf::extensions::GltfExtensionHandler for TextureHintLoader {
     fn dyn_clone(&self) -> Box<dyn bevy::gltf::extensions::ErasedGltfExtensionHandler> {
         Box::new(self.clone())
     }
@@ -51,22 +59,63 @@ impl bevy::gltf::extensions::GltfExtensionHandler for NormalScaleLoader {
         gltf: &bevy::gltf::gltf::Gltf,
         _: &bevy::gltf::GltfLoaderSettings,
     ) {
-        self.scales.clear();
-        if !context.path().path().starts_with("cars/gen22") {
-            return;
-        }
+        self.hints.clear();
+        let gen26 = context.path().path().starts_with("cars/gen26");
         for material in gltf.materials() {
+            if gen26
+                && material
+                    .name()
+                    .is_some_and(|name| crate::materials::tyre_surface(&name.to_ascii_lowercase()))
+            {
+                if let Some(color) = material.pbr_metallic_roughness().base_color_texture() {
+                    self.hints
+                        .insert(color.texture().index(), TextureHint::TyreAlbedo);
+                }
+            }
             if let Some(normal) = material.normal_texture() {
                 if normal.scale() != 1. {
-                    self.scales.insert(normal.texture().index(), normal.scale());
+                    self.hints.insert(
+                        normal.texture().index(),
+                        TextureHint::NormalScale(normal.scale()),
+                    );
+                }
+            }
+            if material.alpha_mode() == bevy::gltf::gltf::material::AlphaMode::Mask {
+                if let Some(color) = material.pbr_metallic_roughness().base_color_texture() {
+                    self.hints.insert(
+                        color.texture().index(),
+                        TextureHint::AlphaCutoff(material.alpha_cutoff().unwrap_or(0.5)),
+                    );
                 }
             }
         }
     }
 
     fn on_texture(&mut self, texture: &bevy::gltf::gltf::Texture, image: Handle<Image>) {
-        if let Some(scale) = self.scales.get(&texture.index()) {
-            self.pending.0.lock().unwrap().insert(image.id(), *scale);
+        if let Some(hint) = self.hints.get(&texture.index()) {
+            self.pending.0.lock().unwrap().insert(image.id(), *hint);
+        }
+    }
+}
+
+// GEN26 rubber is baked around 25/255 sRGB (under 1% linear reflectance).
+// Lift the dark range before mip filtering, preserving black, the compound
+// stripe and sponsor ink. Scale RGB together to keep the hue of the artwork.
+fn lift_rubber(image: &mut Image) {
+    if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
+        return;
+    }
+    let Some(data) = image.data.as_mut() else {
+        return;
+    };
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let peak = pixel[0].max(pixel[1]).max(pixel[2]);
+        if peak >= 112 {
+            continue;
+        }
+        let gain = 1. + 1.1 * (1. - f32::from(peak) / 112.).powi(2);
+        for c in &mut pixel[..3] {
+            *c = (f32::from(*c) * gain).round() as u8;
         }
     }
 }
@@ -130,7 +179,7 @@ pub fn prepare(
     server: Res<AssetServer>,
     detail: Option<Res<TextureDetail>>,
     device: Option<Res<RenderDevice>>,
-    normal_scales: Res<NormalScales>,
+    texture_hints: Res<TextureHints>,
     mut jobs: ResMut<TextureJobs>,
 ) {
     let dropped = detail.map_or(0, |detail| detail.0);
@@ -168,8 +217,8 @@ pub fn prepare(
             ..default()
         };
         let image = std::mem::replace(slot, placeholder);
-        let scale = normal_scales.0.lock().unwrap().remove(id);
-        let task = workers().spawn(async move { process(image, scale, dropped, compress, repeat) });
+        let hint = texture_hints.0.lock().unwrap().remove(id);
+        let task = workers().spawn(async move { process(image, hint, dropped, compress, repeat) });
         jobs.running.push((*id, task));
     }
     let mut running = std::mem::take(&mut jobs.running);
@@ -191,15 +240,21 @@ pub fn prepare(
 
 fn process(
     mut image: Image,
-    scale: Option<f32>,
+    hint: Option<TextureHint>,
     dropped: u32,
     compress: bool,
     repeat: bool,
 ) -> Image {
-    if let Some(scale) = scale {
+    if let Some(TextureHint::NormalScale(scale)) = hint {
         scale_normals(&mut image, scale);
     }
+    if let Some(TextureHint::TyreAlbedo) = hint {
+        lift_rubber(&mut image);
+    }
     if generate_mips(&mut image) {
+        if let Some(TextureHint::AlphaCutoff(cutoff)) = hint {
+            preserve_mask_coverage(&mut image, cutoff);
+        }
         drop_top_mips(&mut image, dropped);
         let mut sampler = match &image.sampler {
             ImageSampler::Descriptor(sampler) => sampler.clone(),
@@ -431,6 +486,50 @@ pub(crate) fn generate_mips(image: &mut Image) -> bool {
     true
 }
 
+/// A thin fence can average below the alpha test and disappear entirely.
+/// Match each mip to the original fraction of visible texels. Prefer the
+/// smallest correction on ties and leave fully transparent texels alone.
+fn preserve_mask_coverage(image: &mut Image, cutoff: f32) {
+    let threshold = (cutoff * 255.).ceil() as u8;
+    if threshold == 0 {
+        return;
+    }
+    let desc = &image.texture_descriptor;
+    let (mut w, mut h) = (desc.size.width as usize, desc.size.height as usize);
+    let Some(data) = &mut image.data else { return };
+    let (base, mut rest) = data.split_at_mut(w * h * 4);
+    let covered = base.chunks_exact(4).filter(|p| p[3] >= threshold).count();
+    if covered == 0 || covered == w * h {
+        return;
+    }
+    let fraction = covered as f64 / (w * h) as f64;
+    for _ in 1..desc.mip_level_count {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        let (level, tail) = rest.split_at_mut(w * h * 4);
+        rest = tail;
+        let target = (fraction * (w * h) as f64).round() as usize;
+        let mut histogram = [0usize; 256];
+        for pixel in level.chunks_exact(4) {
+            histogram[pixel[3] as usize] += 1;
+        }
+        let mut count = 0;
+        let best = (1..=255u8)
+            .rev()
+            .min_by_key(|&alpha| {
+                count += histogram[alpha as usize];
+                (count.abs_diff(target), alpha.abs_diff(threshold))
+            })
+            .unwrap();
+        if best != threshold {
+            let gain = (threshold as f32 / best as f32).clamp(0.5, 2.);
+            for pixel in level.chunks_exact_mut(4) {
+                pixel[3] = (pixel[3] as f32 * gain).round() as u8;
+            }
+        }
+    }
+}
+
 /// Discard up to `count` of the largest mip levels, keeping at least 256 px.
 fn drop_top_mips(image: &mut Image, count: u32) {
     let desc = &image.texture_descriptor;
@@ -464,6 +563,30 @@ mod tests {
     use bevy::{asset::RenderAssetUsages, render::render_resource::Extent3d};
 
     #[test]
+    fn tyre_albedo_lifts_tread_detail_without_tinting_markings() {
+        let image = Image::new(
+            Extent3d {
+                width: 4,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![
+                0, 0, 0, 255, 25, 25, 25, 190, 32, 32, 32, 255, 245, 184, 8, 255,
+            ],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        let result = process(image, Some(TextureHint::TyreAlbedo), 0, false, false);
+        let pixels = result.data.unwrap();
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+        assert!((39..=45).contains(&pixels[4]));
+        assert!(pixels[8] > pixels[4]);
+        assert_eq!(pixels[7], 190);
+        assert_eq!(&pixels[12..16], &[245, 184, 8, 255]);
+    }
+
+    #[test]
     fn external_gen26_art_wraps_outside_the_first_uv_tile() {
         let image = Image::new(
             Extent3d {
@@ -482,6 +605,54 @@ mod tests {
         };
         assert!(matches!(sampler.address_mode_u, ImageAddressMode::Repeat));
         assert!(matches!(sampler.address_mode_v, ImageAddressMode::Repeat));
+    }
+
+    #[test]
+    fn distant_masked_art_retains_coverage_without_changing_blended_art() {
+        // Four 2x2 blocks with a fully opaque texel cluster, a thin
+        // cutout and two empty regions. Two blocks should survive.
+        let mut pixels = Vec::new();
+        for alpha in [255, 255, 160, 160, 255, 255, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0] {
+            pixels.extend([27, 61, 129, alpha]);
+        }
+        let source = Image::new(
+            Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        let blend = process(source.clone(), None, 0, false, false).data.unwrap();
+        let mask = process(source, Some(TextureHint::AlphaCutoff(0.5)), 0, false, false)
+            .data
+            .unwrap();
+        assert_eq!(&mask[..64], &blend[..64]);
+        assert_eq!(blend[71], 112);
+        assert!(mask[71] >= 128);
+        assert_eq!(mask[75], 0);
+        assert_eq!(mask[79], 0);
+        assert_eq!(&mask[68..71], &blend[68..71]);
+    }
+
+    #[test]
+    fn zero_normal_strength_gives_a_flat_surface() {
+        let image = Image::new(
+            Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            [230, 47, 172, 93].repeat(4),
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        );
+        let flat = process(image, Some(TextureHint::NormalScale(0.)), 0, false, false);
+        assert_eq!(flat.data.unwrap(), [128, 128, 255, 93].repeat(5));
     }
 
     #[test]

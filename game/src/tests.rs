@@ -310,10 +310,22 @@ fn gen26_only_rotors_spin_while_all_four_uprights_follow_travel() {
             (wheel, upright)
         })
         .collect();
+    let links = app
+        .world_mut()
+        .spawn((
+            assets::Suspension(0),
+            bevy::mesh::morph::MorphWeights::new(vec![0.; 4], None).unwrap(),
+        ))
+        .id();
     app.update();
     for (i, (wheel, upright)) in pairs.into_iter().enumerate() {
         let rotor = app.world().get::<Transform>(wheel).unwrap();
         let fixed = app.world().get::<Transform>(upright).unwrap();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(links)
+            .unwrap();
+        assert!((weights.weights()[i] * 0.1 - (fixed.translation.y - 0.3542)).abs() < 1e-6);
         assert_eq!(rotor.translation, fixed.translation);
         assert!(rotor.rotation.abs_diff_eq(
             fixed.rotation * Quat::from_rotation_x(1.8 + i as f32 * 0.2),
