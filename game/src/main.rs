@@ -6,7 +6,6 @@ mod benchmark;
 mod camera;
 mod canvas;
 mod controls;
-mod drift;
 mod driving;
 mod effects;
 mod graphics;
@@ -21,7 +20,9 @@ mod pose;
 mod preferences;
 mod race_loop;
 mod road;
+mod scenery;
 mod script;
+mod shaders;
 mod sky;
 mod teams;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod tests;
 mod textures;
 #[cfg(test)]
 mod track_probe;
+mod trackside;
 #[cfg(test)]
 mod visual_review;
 mod wheel_dash;
@@ -75,7 +77,6 @@ pub struct Session {
     pub pending_impact: f64,
     /// Collisions of any car since the effects last drew, for their sparks.
     pub contacts: Vec<effects::Contact>,
-    pub drift_score: drift::DriftScore,
 }
 
 /// Seconds for a collision's camera jolt to fade to about a third.
@@ -131,20 +132,8 @@ fn build_app(mut options: Options) -> Result<App, String> {
         .assets
         .canonicalize()
         .map_err(|error| format!("asset directory {}: {error}", options.assets.display()))?;
-    if (options.host.is_some() || options.join.is_some())
-        && options.car == "gen22"
-        && !options.assets.join("cars/gen22/car.json").is_file()
-    {
-        options.car = "rb6".into();
-    }
-    let teams = if options.car == "gen22" {
-        teams::Teams::load(&options.assets)?
-    } else {
-        teams::Teams::load(&options.assets).unwrap_or_default()
-    };
-    if options.car == "gen22" {
-        teams.selection(&options.team, &options.driver)?;
-    }
+    let teams = teams::Teams::load(&options.assets)?;
+    teams.selection(&options.team, &options.driver)?;
     let mut race = assets::load_race(&options)?;
     let benchmark = if options.benchmark.is_some() {
         let (planned_race, run) = benchmark::Run::plan(&options, &race)?;
@@ -169,12 +158,8 @@ fn build_app(mut options: Options) -> Result<App, String> {
         identities: teams.field(&options)?,
         rig: teams::Rig::load(&options)?,
         guidance: driving::Guidance::new(&race, player),
-        corner_braking: if options.drift() {
-            0.
-        } else {
-            frontend.corner_braking
-        },
-        show_racing_line: !options.drift() && frontend.show_racing_line,
+        corner_braking: frontend.corner_braking,
+        show_racing_line: frontend.show_racing_line,
         show_performance: false,
         camera: rig,
         minimap: hud::Minimap::new(&race.track),
@@ -191,7 +176,6 @@ fn build_app(mut options: Options) -> Result<App, String> {
         impact: 0.,
         pending_impact: 0.,
         contacts: Vec::new(),
-        drift_score: default(),
         screen: if quick_race {
             menu::Screen::Racing
         } else {
@@ -257,8 +241,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
     if let Some(script) = script::Script::from_env().filter(|_| capture_run) {
         app.insert_resource(script);
     }
-    app.add_plugins(plugins)
-        .add_audio_source::<audio::Soundscape>()
+    app.add_plugins(plugins);
+    shaders::install(&mut app);
+    app.add_audio_source::<audio::Soundscape>()
         .add_plugins(EguiPlugin::default())
         // The wheel LCD has its own egui context; the game camera is marked
         // primary explicitly so the two never trade places.
@@ -267,9 +252,12 @@ fn build_app(mut options: Options) -> Result<App, String> {
             ..default()
         })
         .add_plugins(effects::EffectsPlugin)
+        .add_plugins(trackside::TracksidePlugin)
+        .add_plugins(scenery::SceneryPlugin)
         .add_plugins(mirrors::MirrorPlugin)
         .add_systems(Startup, road::setup)
         .add_plugins(graphics::StaticSkyLighting)
+        .add_plugins(menu::TrackPreview)
         .add_plugins(wheel_dash::WheelDashPlugin)
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
         .add_systems(Startup, |mut session: ResMut<Session>| {
@@ -340,13 +328,19 @@ fn build_app(mut options: Options) -> Result<App, String> {
         )
         .add_systems(
             Update,
-            (road::prepare, road::rubber_line, materials::finishes)
+            (
+                trackside::update,
+                road::prepare,
+                road::rubber_line,
+                road::attach_shade,
+                materials::finishes,
+            )
                 .chain()
-                .after(materials::prepare),
+                .after(assets::sync_cars),
         )
         .add_systems(
             EguiPrimaryContextPass,
-            (hud::update, menu::ui, race_loop::ui, drift::ui).chain(),
+            (hud::update, menu::ui, race_loop::ui).chain(),
         )
         .add_systems(wheel_dash::WheelDashPass, wheel_dash::draw)
         .add_systems(
@@ -356,15 +350,9 @@ fn build_app(mut options: Options) -> Result<App, String> {
                 .after(bevy::asset::AssetEventSystems),
         )
         .add_systems(Last, capture);
-    textures::register_normal_scales(&mut app);
-    assets::watch_gpu_uploads(&mut app);
-    if !(cfg!(test) || capture_run) {
-        // A scene's meshes and textures reach the GPU over a few frames rather
-        // than stalling one. Capture runs count frames and need them at once.
-        app.insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame::new(
-            8 << 20,
-        ));
-    }
+    textures::register_texture_hints(&mut app);
+    // Stage imports in meshes::prepare and textures::prepare. A second global
+    // upload cap can leave the track and cars undrawn in interactive races.
     if profile {
         // F1_PROFILE=1 logs per-pass CPU/GPU render timings every few seconds.
         app.add_plugins((
@@ -390,6 +378,11 @@ fn pause_on_focus_loss(
             && options.frames.is_none()
             && options.benchmark.is_none()
             && session.screen == menu::Screen::Racing
+            && session.race.phase != racecraft_sim::Phase::Finished
+            && session.race.entrants[session.player]
+                .timing
+                .finish_time
+                .is_none()
         {
             session.screen = menu::Screen::Paused;
             session.paused = true;
@@ -506,18 +499,6 @@ fn step_race(
     }
     let player = session.player;
     let hit = session.race.entrants[player].car.impact;
-    if !connected
-        && options.as_ref().is_some_and(|options| options.drift())
-        && matches!(
-            session.race.phase,
-            racecraft_sim::Phase::Racing | racecraft_sim::Phase::Finishing
-        )
-    {
-        let Session {
-            drift_score, race, ..
-        } = &mut *session;
-        drift_score.sample(&race.entrants[player].car, 1.0 / PHYSICS_RATE);
-    }
     session.pending_impact = session.pending_impact.max(hit);
     session.impact = (session.impact * (-1. / (PHYSICS_RATE * IMPACT_FADE)).exp()).max(hit);
     session.sample_hud();

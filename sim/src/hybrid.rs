@@ -6,9 +6,8 @@
 //! cornering load. The battery deploys up to the MGU-K's power, tapered away
 //! at very high speed, and recharges under braking and when off the throttle.
 //! The car's DRS button becomes the overtake button: within a second of the
-//! car ahead at an overtake detection point it engages overtake mode (extra
-//! energy and full power to a higher speed); anywhere else it toggles a boost
-//! that spends the battery at full power until the brakes go on.
+//! car ahead it can unlock a higher speed curve and more recharge headroom.
+//! Boost raises driver demand using the same stored energy.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,15 +23,9 @@ const AERO_MIN_SPEED: f64 = 120.0 / 3.6;
 /// Energy store and MGU-K, per car.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HybridSpec {
-    /// MGU-K deployment limit inside straight-mode zones, W.
+    /// DC power limits in watts.
     pub mguk_power: f64,
-    /// Deployment limit elsewhere, W (the 2026 mid-season rule).
     pub corner_power: f64,
-    /// Full power below this road speed, falling to zero at `taper_end`, m/s.
-    pub taper_start: f64,
-    pub taper_end: f64,
-    /// Overtake mode keeps full power to this speed instead.
-    pub overtake_taper_start: f64,
     /// Usable battery window, J.
     pub capacity: f64,
     /// Most energy that may be recovered in one lap, J.
@@ -41,12 +34,12 @@ pub struct HybridSpec {
     pub regen_power: f64,
     /// Harvest off the throttle (ICE-driven part-load charging), W.
     pub coast_power: f64,
-    /// Super clipping: at full throttle above `taper_start` in normal mode the
+    /// Super clipping: at full throttle above 290 km/h in normal mode the
     /// MGU-K turns generator, taking up to this much of the engine's power
     /// to recharge, scaled toward the top of the taper, W.
     pub clip_power: f64,
-    /// Extra energy an overtake grants, J.
-    pub overtake_energy: f64,
+    /// Additional recovery permitted with Overtake, J.
+    pub extra_recovery: f64,
     /// Battery share below which the control unit stops deploying in normal
     /// mode, and above which it deploys in full. In between deployment is
     /// scaled, so normal driving settles where deployment matches harvest.
@@ -55,19 +48,28 @@ pub struct HybridSpec {
 }
 
 impl HybridSpec {
-    /// MGU-K limit at `speed` (m/s) before the battery's state of charge.
-    pub fn taper(&self, speed: f64, overtake: bool) -> f64 {
-        let start = if overtake {
-            self.overtake_taper_start
+    /// FIA C5.2.8, including the alternative curve in designated sectors.
+    pub fn power_limit(&self, speed: f64, overtake: bool, reduced: bool) -> f64 {
+        let v = speed * 3.6;
+        let kw = if overtake && !reduced {
+            7100. - 20. * v
         } else {
-            self.taper_start
+            (1800. - 5. * v).min(6900. - 20. * v)
         };
-        if speed <= start {
-            1.0
-        } else {
-            ((self.taper_end - speed) / (self.taper_end - start)).clamp(0.0, 1.0)
-        }
+        (kw * 1000.).clamp(
+            0.,
+            if reduced {
+                self.corner_power
+            } else {
+                self.mguk_power
+            },
+        )
     }
+}
+
+/// The converted centreline length differs slightly from FIA lap distance.
+pub(crate) fn spa_metres(track: &crate::Track, s: f64) -> Option<f64> {
+    (track.name == "Spa-Francorchamps").then(|| track.wrap(s) * 7004. / track.length)
 }
 
 /// Moving wing elements and how much they change the car in straight mode.
@@ -129,8 +131,8 @@ pub const HARVEST_MIN_SPEED: f64 = 120.0 / 3.6;
 pub struct Battery {
     /// Stored energy, J.
     pub energy: f64,
-    /// Overtake energy not yet spent, J; used before the battery.
-    pub bonus: f64,
+    /// Boost demand ceiling latched on the button edge, W.
+    boost_limit: f64,
     pub mode: DeployMode,
     /// Power this tick, W: positive deploying, negative harvesting.
     pub power: f64,
@@ -140,8 +142,9 @@ pub struct Battery {
     button: bool,
     #[serde(default)]
     harvest_button: bool,
-    /// Overtake already used in the current availability window.
-    overtake_used: bool,
+    pub overtake_active: bool,
+    /// Full-throttle generation taking power from the drive axle.
+    pub clipping: bool,
 }
 
 /// Inputs to one battery tick.
@@ -156,19 +159,22 @@ pub(crate) struct BatteryTick {
     pub throttle: f64,
     pub brake: f64,
     pub speed: f64,
-    /// Inside a straight-mode zone, where the full MGU-K power is allowed.
-    pub straight_zone: bool,
-    /// The engine is driving the wheels this tick (in gear, not shifting).
-    pub driving: bool,
-    /// Brake force at full pedal, N, for regeneration.
-    pub max_brake_force: f64,
+    pub reduced_power: bool,
+    /// Engine power available for clipping, zero while shifting.
+    pub drive_power: f64,
     pub dt: f64,
 }
 
 impl Battery {
+    pub(crate) fn harvest_held(&self) -> bool {
+        self.harvest_button
+    }
+
     pub(crate) fn recover(&mut self) {
         self.mode = DeployMode::Normal;
-        self.bonus = 0.0;
+        self.boost_limit = 0.;
+        self.overtake_active = false;
+        self.clipping = false;
         self.power = 0.0;
     }
 
@@ -183,6 +189,45 @@ impl Battery {
         (self.energy / spec.capacity).clamp(0.0, 1.0)
     }
 
+    pub fn overtake_ready(&self, available: bool) -> bool {
+        available && !self.overtake_active
+    }
+
+    pub(crate) fn reset_overtake_window(&mut self) {
+        self.overtake_active = false;
+        if self.mode == DeployMode::Overtake {
+            self.mode = DeployMode::Normal;
+        }
+    }
+
+    pub fn recovery_limit(&self, spec: &HybridSpec) -> f64 {
+        spec.lap_harvest
+            + if self.overtake_active {
+                spec.extra_recovery
+            } else {
+                0.
+            }
+    }
+
+    /// Account for energy once, including the final partial tick at either limit.
+    pub(crate) fn regenerate(&mut self, spec: &HybridSpec, watts: f64, dt: f64) -> f64 {
+        let room = (spec.capacity - self.energy)
+            .min(self.recovery_limit(spec) - self.lap_harvest)
+            .max(0.);
+        let stored = (watts.clamp(0., spec.regen_power) * dt).min(room);
+        self.energy += stored;
+        self.lap_harvest += stored;
+        self.power = -stored / dt;
+        if self.mode == DeployMode::Harvest && stored >= room {
+            self.mode = if self.overtake_active {
+                DeployMode::Overtake
+            } else {
+                DeployMode::Normal
+            };
+        }
+        stored / dt
+    }
+
     pub fn new_lap(&mut self) {
         self.lap_harvest = 0.0;
     }
@@ -194,107 +239,91 @@ impl Battery {
         self.button = tick.button;
         let harvest_press = tick.harvest_button && !self.harvest_button;
         self.harvest_button = tick.harvest_button;
+        if !tick.overtake_available {
+            self.reset_overtake_window();
+        }
+        let engage = self.overtake_ready(tick.overtake_available)
+            && (press
+                || tick.auto_overtake
+                    && tick.drive_power > 0.
+                    && tick.throttle > 0.05
+                    && tick.brake == 0.
+                    && self.mode != DeployMode::Harvest);
+        self.overtake_active |= engage;
+        let managed = if self.overtake_active {
+            DeployMode::Overtake
+        } else {
+            DeployMode::Normal
+        };
         if harvest_press {
             self.mode = if self.mode == DeployMode::Harvest {
-                DeployMode::Normal
+                managed
             } else {
                 DeployMode::Harvest
             };
-        }
-        if !tick.overtake_available {
-            self.overtake_used = false;
-            if self.mode == DeployMode::Overtake {
-                self.mode = DeployMode::Normal;
-            }
-            self.bonus = 0.0;
-        }
-        // Harvesting is a deliberate choice: automatic overtake waits for it.
-        let engage = tick.overtake_available
-            && !self.overtake_used
-            && (press || tick.auto_overtake && self.mode != DeployMode::Harvest);
-        if engage {
-            self.mode = DeployMode::Overtake;
-            self.bonus = spec.overtake_energy;
-            self.overtake_used = true;
+        } else if engage {
+            self.mode = managed;
         } else if press {
-            self.mode = match self.mode {
-                DeployMode::Normal | DeployMode::Harvest => DeployMode::Boost,
-                DeployMode::Boost => DeployMode::Normal,
-                // Overtake runs to the end of its zone.
-                DeployMode::Overtake => DeployMode::Overtake,
+            self.mode = if self.mode == DeployMode::Boost {
+                managed
+            } else {
+                self.boost_limit = self.power.max(150_000.);
+                DeployMode::Boost
             };
         }
-        if tick.brake > 0.05 && self.mode == DeployMode::Boost {
-            self.mode = DeployMode::Normal;
-        }
 
-        let overtake = self.mode == DeployMode::Overtake;
-        let limit = if tick.straight_zone || overtake {
-            spec.mguk_power
-        } else {
-            spec.corner_power
-        };
-        let normal = ((self.charge(spec) - spec.reserve) / (spec.full_deploy - spec.reserve))
-            .clamp(0.0, 1.0);
-        let level = match self.mode {
-            DeployMode::Normal => normal,
-            DeployMode::Boost => 1.0,
-            // Overtake mode spends its own allowance at full power, then
-            // deploys as normal: it must not drain the driver's battery.
-            DeployMode::Overtake if self.bonus > 0.0 => 1.0,
-            DeployMode::Overtake => normal,
-            DeployMode::Harvest => 0.0,
-        };
-        // Full-power overtake deployment draws on the allowance alone.
-        let available = if overtake && self.bonus > 0.0 {
-            self.bonus / tick.dt
-        } else {
-            (self.energy + self.bonus) / tick.dt
-        };
-        let deploy = if tick.driving && tick.throttle > 0.0 {
-            (limit * spec.taper(tick.speed, overtake) * level * tick.throttle).min(available)
-        } else {
-            0.0
-        };
-        let from_bonus = (deploy * tick.dt).min(self.bonus);
-        self.bonus -= from_bonus;
-        self.energy -= deploy * tick.dt - from_bonus;
-        if self.mode == DeployMode::Boost && self.energy <= 1.0 {
-            self.mode = DeployMode::Normal;
+        let was_clipping = self.clipping;
+        self.clipping = false;
+        self.power = 0.;
+        // Blended braking is credited after rear ABS and wheel lock are known.
+        if tick.brake > 0. {
+            if self.mode == DeployMode::Boost {
+                self.mode = managed;
+            }
+            return 0.;
         }
-
-        // Recover energy under braking (rear axle) and off the throttle.
-        let regen = (tick.brake * tick.max_brake_force * 0.4 * tick.speed).min(spec.regen_power);
-        let coast = if tick.brake <= 0.05 && tick.speed > 15.0 {
-            spec.coast_power * (1.0 - tick.throttle).clamp(0.0, 1.0)
+        if tick.throttle == 0. && tick.speed > 15. {
+            self.regenerate(spec, spec.coast_power, tick.dt);
+            return 0.;
+        }
+        if tick.drive_power <= 0. {
+            return 0.;
+        }
+        let charge = self.charge(spec);
+        // Hysteresis avoids switching drive and generation every other tick.
+        let start = if was_clipping { 290. } else { 295. };
+        let target = if was_clipping {
+            spec.full_deploy
         } else {
-            0.0
+            spec.full_deploy - 0.05
         };
-        let full_throttle = tick.driving && tick.throttle >= 0.99;
         let clip = match self.mode {
-            DeployMode::Normal if full_throttle && self.charge(spec) < spec.full_deploy => {
-                spec.clip_power
-                    * ((tick.speed - spec.taper_start) / (spec.taper_end - spec.taper_start))
-                        .clamp(0.0, 1.0)
+            DeployMode::Normal if charge < target && tick.speed * 3.6 > start => {
+                spec.clip_power * ((tick.speed * 3.6 - 290.) / 55.).clamp(0., 1.)
             }
-            DeployMode::Harvest if full_throttle && tick.speed > HARVEST_MIN_SPEED => {
-                spec.clip_power
-            }
-            _ => 0.0,
+            DeployMode::Harvest if tick.speed > HARVEST_MIN_SPEED => spec.clip_power,
+            _ => 0.,
         };
-        let room = (spec.capacity - self.energy)
-            .min(spec.lap_harvest - self.lap_harvest)
-            .max(0.0);
-        let harvest = ((regen + coast + clip) * tick.dt).min(room);
-        // Clipping costs drive only for the energy actually stored.
-        let clipped = (harvest / tick.dt - regen - coast).max(0.0).min(clip);
-        self.energy += harvest;
-        self.lap_harvest += harvest;
-        self.power = deploy - harvest / tick.dt;
-        if self.mode == DeployMode::Harvest && self.charge(spec) >= 0.995 {
-            self.mode = DeployMode::Normal;
+        if tick.throttle >= 0.99 && clip > 0. {
+            let recovered = self.regenerate(spec, clip.min(tick.drive_power), tick.dt);
+            if recovered > 0. {
+                self.clipping = true;
+                return -recovered;
+            }
         }
-        deploy - clipped
+        let limit = spec.power_limit(tick.speed, self.overtake_active, tick.reduced_power);
+        let level = ((charge - spec.reserve) / (spec.full_deploy - spec.reserve)).clamp(0., 1.);
+        let demand = match self.mode {
+            DeployMode::Normal | DeployMode::Overtake => limit * level,
+            DeployMode::Boost => limit.min(self.boost_limit).max(limit * level),
+            DeployMode::Harvest => 0.,
+        };
+        self.power = (demand * tick.throttle).min(self.energy / tick.dt);
+        self.energy = (self.energy - self.power * tick.dt).max(0.);
+        if self.mode == DeployMode::Boost && self.energy <= 1. {
+            self.mode = managed;
+        }
+        self.power
     }
 }
 
@@ -315,20 +344,30 @@ mod tests {
             throttle,
             brake,
             speed,
-            straight_zone: true,
-            driving: true,
-            max_brake_force: 50_000.0,
+            reduced_power: false,
+            drive_power: 390_000.,
             dt: 1.0 / 360.0,
         }
     }
 
     #[test]
-    fn taper_cuts_power_at_very_high_speed_later_in_overtake_mode() {
-        let spec = spec();
-        assert_eq!(spec.taper(250.0 / 3.6, false), 1.0);
-        assert!(spec.taper(330.0 / 3.6, false) < 0.5);
-        assert_eq!(spec.taper(330.0 / 3.6, true), 1.0);
-        assert_eq!(spec.taper(360.0 / 3.6, true), 0.0);
+    fn fia_power_curves_and_reduced_sector() {
+        for (v, normal, pass) in [
+            (290., 350., 350.),
+            (330., 150., 350.),
+            (337.5, 112.5, 350.),
+            (340., 100., 300.),
+            (345., 0., 200.),
+            (355., 0., 0.),
+        ] {
+            for (active, kw) in [(false, normal), (true, pass)] {
+                assert!((spec().power_limit(v / 3.6, active, false) - kw * 1000.).abs() < 0.01);
+                assert!(
+                    (spec().power_limit(v / 3.6, active, true) - normal.min(250.) * 1000.).abs()
+                        < 0.01
+                );
+            }
+        }
     }
 
     #[test]
@@ -358,45 +397,42 @@ mod tests {
         let p_normal = normal.update(&spec, &tick(false, false, 1.0, 0.0, 60.0));
         let p_boost = boost.update(&spec, &tick(true, false, 1.0, 0.0, 60.0));
         assert!(p_boost > p_normal * 1.2, "{p_boost} {p_normal}");
-        assert_eq!(p_boost, spec.mguk_power);
+        assert_eq!(p_boost, 150_000.);
     }
 
     #[test]
-    fn overtake_spends_bonus_first_and_ends_with_its_zone() {
+    fn overtake_changes_recovery_headroom_without_creating_energy() {
         let spec = spec();
         let mut battery = Battery::full(&spec);
-        battery.energy = spec.capacity * 0.5;
-        let before = battery.energy;
-        battery.update(&spec, &tick(true, true, 1.0, 0.0, 80.0));
-        assert_eq!(battery.mode, DeployMode::Overtake);
-        assert!(battery.bonus < spec.overtake_energy);
-        assert_eq!(battery.energy, before);
-        // Pressing again inside the zone does not cancel it.
-        battery.update(&spec, &tick(false, true, 1.0, 0.0, 80.0));
-        battery.update(&spec, &tick(true, true, 1.0, 0.0, 80.0));
-        assert_eq!(battery.mode, DeployMode::Overtake);
-        battery.update(&spec, &tick(false, false, 1.0, 0.0, 80.0));
+        battery.energy = 0.;
+        battery.lap_harvest = 8.5e6;
+        assert_eq!(battery.regenerate(&spec, 350_000., 1.), 0.);
+        assert_eq!(battery.update(&spec, &tick(true, true, 1., 0., 90.)), 0.);
+        assert_eq!(battery.energy, 0.);
+        assert_eq!(battery.regenerate(&spec, 400_000., 1.), 350_000.);
+        assert_eq!(battery.regenerate(&spec, 350_000., 1.), 150_000.);
+        assert_eq!(battery.lap_harvest, 9e6);
+        battery.update(&spec, &tick(false, false, 1., 0., 90.));
         assert_eq!(battery.mode, DeployMode::Normal);
-        assert_eq!(battery.bonus, 0.0);
+        assert_eq!(battery.regenerate(&spec, 350_000., 1.), 0.);
     }
 
     #[test]
-    fn overtake_spends_only_its_allowance_at_full_power() {
+    fn automatic_overtake_waits_for_drive_power() {
         let spec = spec();
         let mut battery = Battery::full(&spec);
-        battery.energy = spec.capacity * 0.2;
-        let before = battery.energy;
-        // A whole lap of overtake mode at full throttle on a straight.
-        for i in 0..360 * 60 {
-            battery.update(&spec, &tick(i == 0, true, 1.0, 0.0, 70.0));
-        }
+        let mut input = tick(false, true, 0., 1., 50.);
+        input.auto_overtake = true;
+        battery.update(&spec, &input);
+        assert!(battery.overtake_ready(true));
+        input.brake = 0.;
+        input.throttle = 1.;
+        input.drive_power = 0.;
+        battery.update(&spec, &input);
+        assert!(battery.overtake_ready(true));
+        input.drive_power = 390_000.;
+        battery.update(&spec, &input);
         assert_eq!(battery.mode, DeployMode::Overtake);
-        // Below the reserve, normal deployment is off: only the allowance was spent.
-        assert!(
-            battery.energy >= before - 1.0,
-            "{} < {before}",
-            battery.energy
-        );
     }
 
     #[test]
@@ -427,16 +463,19 @@ mod tests {
     }
 
     #[test]
-    fn braking_harvests_within_the_lap_limit() {
+    fn clipping_trades_drive_for_charge_and_stops_at_lap_limit() {
         let spec = spec();
         let mut battery = Battery::full(&spec);
-        battery.energy = 0.0;
-        for _ in 0..360 * 60 {
-            battery.update(&spec, &tick(false, false, 0.0, 1.0, 70.0));
-        }
-        assert!((battery.lap_harvest - spec.lap_harvest.min(spec.capacity)).abs() < 1.0);
+        battery.energy *= 0.5;
+        let input = tick(false, false, 1., 0., 90.);
+        let before = battery.energy;
+        let power = battery.update(&spec, &input);
+        assert!(power < 0. && battery.clipping);
+        assert_eq!(battery.energy, before - power * input.dt);
+        battery.lap_harvest = spec.lap_harvest;
+        assert!(battery.update(&spec, &input) > 0.);
         battery.new_lap();
-        assert_eq!(battery.lap_harvest, 0.0);
+        assert_eq!(battery.lap_harvest, 0.);
     }
 
     #[test]

@@ -27,6 +27,11 @@
 
 ## Car artwork
 
+- [ ] Match the in-game Gen26 lighting and materials to the
+  [Blender control renders](docs/verification/gen26-blender/README.md).
+  Recreate the studio cameras and lights in Bevy, then compare all 30 views
+  side by side. Check paint highlights, carbon detail, tyre sheen, visor
+  reflections and contact shadows. Verify the result on Spa in sun and rain.
 - Continue custom team artwork on the separate livery branch stacked on 2.0.
   The core branch uses neutral stock body paint and retains shared geometry.
 - The 2026 roster renames teams (`alphatauri` -> `racingbulls`, `alfaromeo` ->

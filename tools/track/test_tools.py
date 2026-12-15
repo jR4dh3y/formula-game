@@ -191,8 +191,12 @@ class AssetToolsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting alpha"):
             convert_material(Model(), {"name": "fence"}, config)
 
-    def test_bahrain_runoff_is_visible_and_scenery_uses_cutout_depth(self):
-        config = json.loads((Path(__file__).parent / "tracks/bahrain.json").read_text())
+    def test_runoff_is_visible_and_scenery_uses_cutout_depth(self):
+        config = {
+            "asphalt": ["asphalt"], "kerb": [], "grass": [], "gravel": ["gravel"], "concrete": [],
+            "material_alpha": {"OPAQUE": ["gravel"], "MASK": ["fence"], "BLEND": ["glass"]},
+            "material_pbr": {"asphalt": {"metallicFactor": 0, "roughnessFactor": 0.9}},
+        }
 
         class Model:
             def image(self, material, cap):
@@ -201,17 +205,17 @@ class AssetToolsTest(unittest.TestCase):
         # Reproduce the upstream gravel error: an opaque texture multiplied by
         # zero alpha was discarded in MASK mode, hiding a million square metres.
         gravel = convert_material(Model(), {
-            "name": "Bahrainv3001791Mtl_7", "alphaMode": "MASK",
+            "name": "gravel", "alphaMode": "MASK",
             "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 0]},
         }, config)
         fence = convert_material(Model(), {
-            "name": "Bahrainv3001791Mtl_1", "alphaMode": "BLEND",
+            "name": "fence", "alphaMode": "BLEND",
         }, config)
         glass = convert_material(Model(), {
-            "name": "Bahrainv3001791Mtl_97", "alphaMode": "BLEND",
+            "name": "glass", "alphaMode": "BLEND",
         }, config)
         asphalt = convert_material(Model(), {
-            "name": "Bahrainv3001791Mtl_73",
+            "name": "asphalt",
             "pbrMetallicRoughness": {"metallicFactor": 0.5, "roughnessFactor": 0.3},
         }, config)
         self.assertEqual(asphalt.metallic, 0)

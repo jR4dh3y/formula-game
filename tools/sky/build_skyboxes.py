@@ -10,8 +10,8 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = {
-    'clear': ('qwantani_noon_puresky', 'd070d48c8e802c92027b0f7b1965b5bd820b0d25afca225503abfec67e00ad07'),
-    'storm': ('overcast_soil_puresky', '5414e1ac0c35e451d28595b2a2cba05e2ca301fdeb755b0a469408443093dafc'),
+    'clear': ('kloofendal_48d_partly_cloudy_puresky', '3061c00a16ecae748e84fd6c44c04804f539c118bb66325db858bad87b11bf88'),
+    'storm': ('kloofendal_overcast_puresky', '312b1b04b7f10057a4f1418abc59d1166c8933cc93fc72051502edaf8d6b2fcd'),
 }
 
 
@@ -19,8 +19,11 @@ def build(source, destination):
     panorama = cv2.imread(str(source), cv2.IMREAD_UNCHANGED)[..., ::-1]
     height, width, _ = panorama.shape
     # Preserve cloud contrast while fitting radiance into an embedded sRGB image.
-    scale = np.percentile(panorama[:height // 2], 95)
-    panorama = np.clip(panorama / scale, 0., 1.)
+    scale = np.percentile(panorama[:height // 2], 98)
+    panorama = np.clip(panorama / scale, 0., 1.) ** (1.65 if destination.name == "storm" else .78)
+    if destination.name == "clear":
+        # Preserve a cool blue zenith and roll gently into white near the horizon.
+        panorama = np.clip(panorama * np.array([.99, 1.01, 1.09], dtype=np.float32), 0., 1.)
     for size in (128, 256, 512):
         u, v = np.meshgrid((np.arange(size) + .5) / size * 2 - 1,
                            (np.arange(size) + .5) / size * 2 - 1)
@@ -31,6 +34,9 @@ def build(source, destination):
         for x, y, z in faces:
             longitude = np.arctan2(x, z)
             latitude = np.arctan2(y, np.sqrt(x * x + z * z))
+            # Match the sun heading used by the track probe and lighting rig.
+            if destination.name == "clear":
+                longitude += 2 * np.pi * (1218.5 / 2048 - .5) - .6289321
             px = ((longitude / (2 * np.pi) + .5) * width - .5).astype(np.float32)
             py = ((.5 - latitude / np.pi) * height - .5).astype(np.float32)
             face = cv2.remap(panorama, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
@@ -47,11 +53,13 @@ def main():
     output = ROOT / 'game/sky'
     output.mkdir(exist_ok=True)
     for name, (asset, digest) in SOURCES.items():
-        source = args.cache / f'{name}.hdr'
+        resolution = '4k' if name == 'clear' else '2k'
+        suffix = '_4k' if name == 'clear' else ''
+        source = args.cache / f'{asset}{suffix}.hdr'
         if not source.exists():
             partial = source.with_suffix(".hdr.part")
             subprocess.run(['curl', '-fL', '--retry', '2', '--max-time', '120',
-                            f'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/{asset}_2k.hdr',
+                            f'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/{resolution}/{asset}_{resolution}.hdr',
                             '-o', str(partial)], check=True)
             if digest and hashlib.sha256(partial.read_bytes()).hexdigest() != digest:
                 partial.unlink()

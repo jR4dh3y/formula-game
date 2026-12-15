@@ -121,6 +121,8 @@ struct Shared {
     impact: AtomicF32,
     impacts: AtomicU32,
     thunders: AtomicU32,
+    crowd_gain: AtomicF32,
+    crowd_pan: AtomicF32,
     storm: AtomicBool,
     player: Feed,
     rivals: [Feed; RIVALS],
@@ -187,7 +189,21 @@ struct Rival {
     space: Space,
 }
 
-/// Wind, tyres, kerbs, drivetrain and impacts around the player.
+/// Filtered, crossfaded stadium loop. See game/audio/STANDS.md.
+const CROWD: &[u8] = include_bytes!("../../audio/stands.pcm");
+const CROWD_FRAMES: usize = CROWD.len() / 2 * 3;
+
+// The mono loop is stored at one third of the mixer rate. Interpolate
+// across the loop boundary too, without decoding or allocating per lap.
+fn crowd_sample(position: usize) -> f32 {
+    let read = |i| i16::from_le_bytes([CROWD[i], CROWD[i + 1]]) as f32 / 32768.;
+    let offset = position / 3 * 2;
+    let current = read(offset);
+    let next = read((offset + 2) % CROWD.len());
+    current + (next - current) * (position % 3) as f32 / 3.
+}
+
+/// Wind, tyres, kerbs, drivetrain, impacts and grandstands.
 struct Ambience {
     noise: [Noise; 2],
     wind: [[OnePole; 2]; 2],
@@ -206,6 +222,8 @@ struct Ambience {
     thunders: u32,
     thunder: f32,
     thunder_body: OnePole,
+    crowd_position: usize,
+    crowd_space: Space,
 }
 
 impl Ambience {
@@ -228,6 +246,8 @@ impl Ambience {
             thunders: 0,
             thunder: 0.,
             thunder_body: OnePole::new(180.),
+            crowd_position: 0,
+            crowd_space: Space::new(),
         }
     }
 }
@@ -262,6 +282,8 @@ struct Targets {
     kerb: f32,
     offroad: f32,
     wheel_rps: f32,
+    crowd_gain: f32,
+    crowd_pan: f32,
     player_gain: f32,
     player_pan: f32,
     rival_gain: [f32; RIVALS],
@@ -376,6 +398,8 @@ impl Mixer {
         } else {
             0.
         };
+        t.crowd_gain = s.crowd_gain.get();
+        t.crowd_pan = s.crowd_pan.get();
         t.master = s.master.get();
         t.engine = s.engine.get();
         t.effects = s.effects.get();
@@ -546,7 +570,16 @@ impl Mixer {
             a.thunder *= 1. - 1. / (2.2 * RATE);
         }
         let center = squeal + scrub + drum + rumble + whine + thump + thunder;
-        (center + wind[0], center + wind[1])
+        let sample = crowd_sample(a.crowd_position);
+        if !self.shared.paused.load(Ordering::Relaxed) {
+            a.crowd_position = (a.crowd_position + 1) % CROWD_FRAMES;
+        }
+        let (left, right) = a.crowd_space.place(
+            sample,
+            self.targets.crowd_gain * (1. - 0.65 * m.onboard),
+            self.targets.crowd_pan,
+        );
+        (center + wind[0] + left, center + wind[1] + right)
     }
 }
 
@@ -636,7 +669,26 @@ fn publish(feed: &Feed, id: u32, car: &racecraft_sim::Car, throttle: f32, brake:
         .store(car.powertrain.limiter, Ordering::Relaxed);
 }
 
+// Use a bounded spatial mix so adjacent seating blocks blend smoothly
+// and a packed straight never overwhelms the engines.
+fn crowd_mix(offsets: impl Iterator<Item = DVec3>, right: DVec3) -> (f32, f32) {
+    let mut direction = 0.;
+    let mut weight = 0.;
+    for offset in offsets {
+        let distance = offset.length() as f32;
+        if distance >= 130. {
+            continue;
+        }
+        let strength = (1. - smoothstep(15., 130., distance)).powi(3);
+        direction += strength * offset.normalize_or_zero().dot(right) as f32;
+        weight += strength;
+    }
+    (weight.min(1.) * 0.86, 0.76 * direction / weight.max(0.001))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn update(
+    stands: Query<&GlobalTransform, With<crate::trackside::Stand>>,
     mut session: ResMut<Session>,
     keys: Res<ButtonInput<KeyCode>>,
     options: Res<Options>,
@@ -686,6 +738,14 @@ pub fn update(
     let mut forward = look - eye;
     forward.y = 0.;
     let right = forward.normalize_or(DVec3::X).cross(DVec3::Y);
+    let (gain, pan) = crowd_mix(
+        stands
+            .iter()
+            .map(|stand| stand.translation().as_dvec3() - eye),
+        right,
+    );
+    s.crowd_gain.set(gain);
+    s.crowd_pan.set(pan);
     let onboard = session.camera.mode == Mode::Cockpit;
     s.onboard.set(if onboard { 1. } else { 0. });
 
@@ -807,6 +867,35 @@ mod tests {
         shared.player.gain.set(1.);
         shared.player.doppler.set(1.);
         Mixer::new(shared)
+    }
+
+    #[test]
+    fn stands_pan_fall_silent_and_respect_the_effects_bus() {
+        let right = DVec3::X;
+        assert_eq!(crowd_mix([right * 140.].into_iter(), right), (0., 0.));
+        let (gain, pan) = crowd_mix([right * 20., right * 25.].into_iter(), right);
+        assert!(pan > 0.5 && gain > 0.5 && gain <= 1.);
+        let mut mixer = mixer(Kind::V8);
+        let shared = mixer.shared.clone();
+        shared.engine.set(0.);
+        shared.crowd_gain.set(gain);
+        shared.crowd_pan.set(pan);
+        let mut energy = [0.; 2];
+        for _ in 0..48000 {
+            let (l, r) = mixer.frame();
+            energy[0] += l * l;
+            energy[1] += r * r;
+        }
+        assert!(energy[1] > energy[0] * 2. && energy[1] > 0.01);
+        shared.paused.store(true, Ordering::Relaxed);
+        let position = mixer.ambience.crowd_position;
+        mixer.frame();
+        assert_eq!(mixer.ambience.crowd_position, position);
+        shared.effects.set(0.);
+        for _ in 0..48000 {
+            mixer.frame();
+        }
+        assert!(mixer.frame().1.abs() < 1e-5);
     }
 
     #[test]

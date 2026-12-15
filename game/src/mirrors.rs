@@ -19,7 +19,7 @@ use bevy::{
     core_pipeline::tonemapping::Tonemapping,
     gltf::GltfMaterialName,
     light::{Cascades, EnvironmentMapLight, SimulationLightSystems, Skybox},
-    mesh::VertexAttributeValues,
+    mesh::{Indices, VertexAttributeValues},
     pbr::DistanceFog,
     prelude::*,
     render::render_resource::TextureFormat,
@@ -196,10 +196,14 @@ fn attach(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    // Some cars export the two panes as separate primitives. Resource
+    // insertion is deferred, so share the new target within this pass too.
+    let mut pending = None;
     for (entity, name, surface, mesh, material) in &surfaces {
+        let chrome = name.0 == "source_chrome";
         if surface.entrant != session.player
             || surface.lod.is_some()
-            || !name.0.to_ascii_lowercase().contains("mirror")
+            || (!chrome && !name.0.to_ascii_lowercase().contains("mirror"))
         {
             continue;
         }
@@ -216,7 +220,15 @@ fn attach(
         else {
             continue;
         };
-        let found = panes(positions, normals);
+        // GEN22 shares a chrome primitive between the mirrors and rear
+        // lights. Only the two outboard, forward islands are glass.
+        let glass = |p: &[f32; 3]| p[0].abs() > 0.4 && p[2] > 0.8;
+        let found = if chrome {
+            let points: Vec<_> = positions.iter().copied().filter(glass).collect();
+            panes(&points, &vec![[0., 0., -1.]; points.len()])
+        } else {
+            panes(positions, normals)
+        };
         let Some(first) = found.first() else {
             continue;
         };
@@ -224,9 +236,35 @@ fn attach(
         let uvs = glass_uvs(positions, &found);
         let mut live = crate::meshes::renderable(source);
         live.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        let (entity, plain) = if chrome {
+            let Some(indices) = source.indices() else {
+                continue;
+            };
+            let (mut panes, mut rest) = (Vec::new(), Vec::new());
+            for i in indices.iter() {
+                if glass(&positions[i]) {
+                    panes.push(i as u32);
+                } else {
+                    rest.push(i as u32);
+                }
+            }
+            let mut housing = crate::meshes::renderable(source);
+            housing.insert_indices(Indices::U32(rest));
+            let mut original = crate::meshes::renderable(source);
+            original.insert_indices(Indices::U32(panes.clone()));
+            live.insert_indices(Indices::U32(panes));
+            let plain = meshes.add(original);
+            commands.entity(entity).insert(Mesh3d(meshes.add(housing)));
+            let child = commands
+                .spawn((ChildOf(entity), Mesh3d(plain.clone()), material.clone()))
+                .id();
+            (child, plain)
+        } else {
+            (entity, mesh.0.clone())
+        };
         let live = meshes.add(live);
 
-        let image = match mirrors.as_deref() {
+        let image = match pending.as_ref().or(mirrors.as_deref()) {
             Some(mirrors) if mirrors.height == height => mirrors.image.clone(),
             _ => {
                 let image = images.add(Image::new_target_texture(
@@ -248,13 +286,13 @@ fn attach(
                 };
                 match mirrors.as_deref_mut() {
                     Some(mirrors) => *mirrors = created,
-                    None => commands.insert_resource(created),
+                    None => pending = Some(created),
                 }
                 image
             }
         };
         commands.entity(entity).insert(MirrorGlass {
-            plain: (mesh.0.clone(), material.0.clone()),
+            plain: (plain, material.0.clone()),
             live,
         });
         for pane in &found {
@@ -295,6 +333,9 @@ fn attach(
                 mount(pane),
             ));
         }
+    }
+    if let Some(created) = pending {
+        commands.insert_resource(created);
     }
 }
 

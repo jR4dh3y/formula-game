@@ -53,7 +53,7 @@ pub fn rgb(hex: &str) -> Option<[u8; 3]> {
 
 impl Teams {
     pub fn load(root: &Path) -> Result<Self, String> {
-        let path = root.join("cars/gen22/teams.json");
+        let path = root.join("cars/gen26/teams.json");
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -110,7 +110,7 @@ impl Teams {
         } else {
             self.teams.iter().find(|t| t.id == team)
         }
-        .ok_or_else(|| format!("unknown gen22 team '{team}'"))?;
+        .ok_or_else(|| format!("unknown GEN26 team '{team}'"))?;
         let driver = if driver.is_empty() {
             team.drivers.first()
         } else {
@@ -174,10 +174,7 @@ impl Teams {
     ) -> Result<Vec<Option<Identity>>, String> {
         // The RB6 races as itself; the 2026 car borrows the roster when it
         // is installed and races anonymously otherwise.
-        if options.car == "rb6"
-            || options.drift()
-            || options.car == "gen26" && self.teams.is_empty()
-        {
+        if options.car == "rb6" || options.car == "gen26" && self.teams.is_empty() {
             return Ok(vec![None; options.opponents + 1]);
         }
         let (team, driver) = self.selection(&options.team, &options.driver)?;
@@ -232,6 +229,9 @@ pub struct Rig {
     /// which the driver's arms and head were baked, one per morph target.
     #[serde(default)]
     pub driver_poses: Vec<f32>,
+    /// Two quarter-turn displacement bases following the four arm poses.
+    #[serde(default)]
+    pub rigid_grips: bool,
     /// Finger-pull morph targets ("up", "down"), after the steering poses.
     #[serde(default)]
     pub driver_shift_poses: Vec<String>,
@@ -260,6 +260,18 @@ impl Rig {
     /// unmorphed mesh is the straight-ahead pose.
     pub fn driver_weights(&self, wheel: f32, weights: &mut [f32]) {
         weights.fill(0.);
+        if self.rigid_grips && (weights.len() == self.driver_poses.len() + 2 || weights.len() == 2)
+        {
+            // Linear interpolation between hand poses cuts across the rim.
+            // Combine the +/-90 degree offsets to reproduce R(angle) - I.
+            let (sin, cos) = wheel.sin_cos();
+            let start = weights.len() - 2;
+            weights[start] = (1. - cos + sin) * 0.5;
+            weights[start + 1] = (1. - cos - sin) * 0.5;
+            if start == 0 {
+                return;
+            }
+        }
         let mut knots: Vec<(f32, Option<usize>)> = self
             .driver_poses
             .iter()
@@ -305,7 +317,19 @@ impl Rig {
     pub fn load(options: &crate::options::Options) -> Result<Self, String> {
         let path = options
             .assets
-            .join(format!("cars/{}/car.json", options.car));
+            .join(crate::assets::model_path(
+                options,
+                Some(&options.team),
+                false,
+            ))
+            .with_extension("json");
+        let path = if path.is_file() {
+            path
+        } else {
+            options
+                .assets
+                .join(format!("cars/{}/car.json", options.car))
+        };
         serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -320,6 +344,24 @@ mod tests {
             &serde_json::to_vec(&serde_json::json!({"season":2022,"teams":teams})).unwrap(),
         )
         .unwrap()
+    }
+    #[test]
+    fn gloves_follow_the_rim_between_baked_arm_poses() {
+        let rig = Rig {
+            driver_poses: vec![-2.16, -1.08, 1.08, 2.16],
+            rigid_grips: true,
+            ..Default::default()
+        };
+        for step in -216..=216 {
+            let angle = step as f32 * 0.01;
+            let mut w = [0.; 6];
+            rig.driver_weights(angle, &mut w);
+            let mut distant = [0.; 2];
+            rig.driver_weights(angle, &mut distant);
+            assert_eq!(distant, w[4..]);
+            assert!((1. - w[4] - w[5] - angle.cos()).abs() < 1e-6);
+            assert!((w[4] - w[5] - angle.sin()).abs() < 1e-6);
+        }
     }
     #[test]
     fn driver_pose_weights_blend_neighbouring_targets() {

@@ -25,8 +25,6 @@ pub struct Controls {
     drs_press_age: Option<f32>,
     /// 2026 harvest-mode toggle, queued like a shift.
     harvest: bool,
-    /// Held: Space or gamepad D-pad left.
-    pub handbrake: bool,
     /// The stick, not the keys, set the steering last.
     analog: bool,
     /// Car speed in m/s, for the speed-sensitive keyboard steering rate.
@@ -119,8 +117,12 @@ pub fn update(
     time: Res<Time>,
     mut session: ResMut<Session>,
     benchmark: Option<Res<crate::benchmark::Run>>,
-    mut online: Option<ResMut<crate::online::Online>>,
+    menus: (
+        Option<ResMut<crate::online::Online>>,
+        Option<ResMut<menu::Frontend>>,
+    ),
 ) {
+    let (mut online, mut frontend) = menus;
     let (keys, mut pad_events) = input;
     if benchmark.is_some() {
         session.controls = Controls::default();
@@ -152,6 +154,20 @@ pub fn update(
     let pad = active_pad(&pads, &mut active);
     session.controls.speed = session.race.entrants[session.player].car.speed();
     let actions = session.controls.update(&keys, pad, time.delta_secs());
+    if session.screen == Screen::Racing
+        && session.pings.is_empty()
+        && (session.race.entrants[session.player]
+            .timing
+            .finish_time
+            .is_some()
+            || session.race.phase == racecraft_sim::Phase::Finished)
+    {
+        session.controls = Controls::default();
+        return;
+    }
+    if (actions.menu || actions.pause) && frontend.as_mut().is_some_and(|f| f.cancel_compare()) {
+        return;
+    }
     if actions.menu || actions.pause {
         match session.screen {
             Screen::Racing => {
@@ -202,7 +218,6 @@ pub fn update(
             }
         } else {
             session.race.recover(player);
-            session.drift_score.discard_chain();
         }
         session.recover_hud();
     }
@@ -285,10 +300,6 @@ impl Controls {
             self.drs_press_age = Some(0.);
         }
 
-        // Handbrake, held: Space or gamepad X/Square (West is the downshift,
-        // so it is D-pad left here).
-        self.handbrake =
-            held(&[KeyCode::Space]) || pad.is_some_and(|pad| pad.pressed(GamepadButton::DPadLeft));
         // 2026 cars: H (gamepad D-pad down) toggles harvest mode.
         self.harvest |= pressed(&[KeyCode::KeyH]) || pad_pressed(GamepadButton::DPadDown);
 
@@ -357,7 +368,6 @@ impl Controls {
             shift_down: self.shift_down,
             drs: self.drs,
             harvest: self.harvest,
-            handbrake: self.handbrake,
         };
         self.shift_up = false;
         self.shift_down = false;
