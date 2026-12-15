@@ -491,7 +491,7 @@ impl Online {
                                 },
                             );
                             summary(ui, "Automatic gears", yes(s.assists.automatic_gears));
-                            summary(ui, "DRS anywhere", yes(s.assists.drs_anywhere));
+                            summary(ui, "Overtake anywhere", yes(s.assists.drs_anywhere));
                             summary(ui, "Tyres", format!("{:?}", s.setup.compound));
                             summary(
                                 ui,
@@ -828,7 +828,7 @@ fn rules(ui: &mut egui::Ui, settings: &mut RaceSettings, max_ai: usize) {
             field(ui, "Automatic gears", |ui| {
                 ui.checkbox(&mut settings.assists.automatic_gears, "");
             });
-            field(ui, "DRS anywhere", |ui| {
+            field(ui, "Overtake anywhere", |ui| {
                 ui.checkbox(&mut settings.assists.drs_anywhere, "");
             });
             field(ui, "Front wing", |ui| {

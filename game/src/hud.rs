@@ -1,6 +1,7 @@
 //! Race HUD drawn through egui in Bevy.
 
 mod instruments;
+pub(crate) use instruments::{energy_example, progress};
 #[cfg(test)]
 mod proof;
 mod telemetry;
@@ -122,25 +123,49 @@ fn housing(hud: &Hud, x: f32, y: f32, w: f32, h: f32, scale: f32) {
         Finish::Digital => 6.,
         Finish::Analog => 12.,
     };
+    let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+    let shadow = Color::from_black_alpha(96);
     hud.plate(
-        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+        rect.translate(egui::vec2(1., 3.) * scale),
         cut * scale,
+        shadow,
+        shadow,
+        shadow,
+    );
+    hud.plate(
+        rect,
+        cut * scale,
+        Color::from_rgb(126, 135, 139),
+        Color::from_gray(4),
+        Color::from_gray(9),
+    );
+    hud.plate(
+        rect.shrink(2.2 * scale),
+        (cut - 1.) * scale,
         colors.top,
         colors.bottom,
         colors.edge,
     );
 }
 
-/// Recessed black readout window.
+/// A lower catchlight and dark lip set the LCD behind the front plate.
 fn well(hud: &Hud, x: f32, y: f32, w: f32, h: f32, scale: f32) {
-    let colors = hud.finish.colors();
+    let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
     hud.plate(
-        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
-        3. * scale,
-        Color::from_rgb(3, 7, 8),
-        Color::from_rgb(10, 17, 19),
-        colors.edge.gamma_multiply(0.7),
+        rect,
+        4. * scale,
+        Color::BLACK,
+        Color::from_rgb(89, 98, 99),
+        Color::from_gray(21),
     );
+    hud.plate(
+        rect.shrink(1.6 * scale),
+        3. * scale,
+        Color::from_rgb(2, 5, 6),
+        Color::from_rgb(11, 19, 21),
+        Color::BLACK,
+    );
+    hud.lcd_glass(rect.shrink(3. * scale));
 }
 
 /// Small caption printed on a housing or inside a readout.
@@ -354,13 +379,57 @@ impl Minimap {
     }
 }
 
-fn draw_map(hud: &Hud, _style: &HudStyle, session: &Session, mode: MapMode, scale: f32) {
+/// Paint the actual instruments into the settings columns, with the same
+/// telemetry and layout as the race. No second egui context or camera.
+pub(crate) fn preview(ui: &mut egui::Ui, session: &Session, settings: Settings, map: bool) {
+    let (width, height) = if map {
+        let size = match settings.map {
+            MapMode::FullCircuit => 288.,
+            MapMode::Nearby => 378.,
+        };
+        (size, size)
+    } else {
+        match settings.layout {
+            Layout::Segments => (556., 278.),
+            Layout::Gauges => (520., 380.),
+        }
+    };
+    let scale = (ui.available_width() / width).min(1.);
+    let size = egui::vec2(width, height) * scale;
+    let (area, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size.y),
+        egui::Sense::hover(),
+    );
+    if !ui.is_rect_visible(area) || scale <= 0. {
+        return;
+    }
+    let rect = egui::Rect::from_center_size(area.center(), size);
+    let hud = Hud {
+        painter: ui.painter_at(rect),
+        size: rect.max.to_vec2(),
+        finish: match settings.layout {
+            Layout::Segments => Finish::Digital,
+            Layout::Gauges => Finish::Analog,
+        },
+    };
+    if map {
+        draw_map(&hud, session, settings.map, scale, rect.top());
+    } else {
+        let style = HudStyle {
+            regular: FontFamily::Name("regular".into()),
+            bold: FontFamily::Name("bold".into()),
+        };
+        instruments::draw(&hud, &style, session, settings.layout, scale);
+    }
+}
+
+fn draw_map(hud: &Hud, session: &Session, mode: MapMode, scale: f32, top: f32) {
     let size = match mode {
         MapMode::FullCircuit => 240.,
         MapMode::Nearby => 330.,
     } * scale;
     let mx = hud.width() - size - 24. * scale;
-    let my = 24. * scale;
+    let my = top + 24. * scale;
     let inset = 24. * scale;
     let rect = egui::Rect::from_min_max(
         egui::pos2(mx + inset, my + inset),
@@ -1069,7 +1138,7 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
 
     instruments::tyres(hud, style, session, display.layout, scale);
 
-    draw_map(hud, style, session, display.map, scale);
+    draw_map(hud, session, display.map, scale, 0.);
 
     // ---- Results: provisional as soon as the player takes the flag.
     let final_results = race.phase == Phase::Finished;

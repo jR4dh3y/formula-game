@@ -8,16 +8,16 @@ use bevy::{
     world_serialization::WorldInstanceReady,
 };
 use racecraft_sim::{Assists, CarGeometry, CarSpec, DriverProfile, EntrantConfig, Race, Track};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 #[derive(Component)]
 pub struct CarVisual(pub usize);
 
 /// Excluded from the main camera; the sun also renders this shadow proxy layer.
 pub const PLAYER_SHADOW_LAYER: usize = 1;
+/// Excluded from the main camera and car preview (layer 2); holds
+/// spatially-chunked opaque track shadow proxies.
+pub const TRACK_SHADOW_LAYER: usize = 3;
 
 #[derive(Component)]
 pub struct PlayerShadowProxy;
@@ -44,9 +44,8 @@ fn inset_mesh(mesh: &Mesh, distance: f32) -> Option<Mesh> {
     Some(inset)
 }
 
-/// Default distance at which opponent meshes crossfade (over ten metres).
+/// Default distance at which opponent meshes switch to their far LOD.
 pub const OPPONENT_LOD_DISTANCE: f32 = 40.;
-const OPPONENT_LOD_MARGIN: f32 = 5.;
 
 /// Current opponent near/far swap distance, from the video settings.
 #[derive(Resource, PartialEq)]
@@ -82,12 +81,22 @@ struct CarScene {
     shadow_only: bool,
 }
 
+const OPPONENT_LOD_MARGIN: f32 = 5.0;
+
 fn opponent_range(far: bool, distance: f32) -> bevy::camera::visibility::VisibilityRange {
-    let transition = (distance - OPPONENT_LOD_MARGIN)..(distance + OPPONENT_LOD_MARGIN);
-    bevy::camera::visibility::VisibilityRange {
-        start_margin: if far { transition.clone() } else { 0.0..0.0 },
-        end_margin: if far { f32::MAX..f32::MAX } else { transition },
-        use_aabb: false,
+    let band = (distance - OPPONENT_LOD_MARGIN).max(0.)..(distance + OPPONENT_LOD_MARGIN);
+    if far {
+        bevy::camera::visibility::VisibilityRange {
+            start_margin: band,
+            end_margin: f32::MAX..f32::MAX,
+            use_aabb: false,
+        }
+    } else {
+        bevy::camera::visibility::VisibilityRange {
+            start_margin: 0.0..0.0,
+            end_margin: band,
+            use_aabb: false,
+        }
     }
 }
 
@@ -164,6 +173,10 @@ impl ShiftTracker {
 #[derive(Component)]
 pub struct DriverMorph(pub(crate) usize);
 
+/// Blender travel targets in FL, FR, RL, RR order, one per upright.
+#[derive(Component)]
+pub struct Suspension(pub(crate) usize);
+
 #[derive(Component)]
 pub struct DriverBody {
     full: Handle<Mesh>,
@@ -179,7 +192,9 @@ fn cockpit_suit(source: &Mesh) -> Option<Mesh> {
     };
     let indices: Vec<_> = source.indices()?.iter().map(|i| i as u32).collect();
     let visible: Vec<_> = indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|tri| {
             !tri.iter().any(|i| {
                 let [x, y, z] = points[*i as usize];
@@ -200,6 +215,11 @@ fn cockpit_suit(source: &Mesh) -> Option<Mesh> {
 #[derive(Component)]
 pub struct DriverHelmet(pub(crate) usize);
 
+/// Cockpit-only interior geometry on the player's car (wheel electronics, seat
+/// leather, belts) hidden in Chase view and restored in Cockpit / TV views.
+#[derive(Component)]
+pub struct CockpitInterior;
+
 #[derive(Component)]
 pub struct VisualReady;
 
@@ -211,47 +231,6 @@ pub struct VisualAssets {
     handles: Vec<Handle<bevy::world_serialization::WorldAsset>>,
     started: Option<f64>,
     scene_count: usize,
-    cpu_ready: bool,
-    upload_probe: Option<u64>,
-}
-
-#[derive(Resource, Clone, Default)]
-pub struct GpuUploads {
-    requested: u64,
-    complete: Arc<AtomicU64>,
-}
-
-pub fn watch_gpu_uploads(app: &mut App) {
-    use bevy::render::{
-        render_asset::RenderAssetBytesPerFrameLimiter, Extract, ExtractSchedule, Render, RenderApp,
-        RenderSystems,
-    };
-
-    let uploads = GpuUploads::default();
-    app.insert_resource(uploads.clone());
-    if let Some(render) = app.get_sub_app_mut(RenderApp) {
-        render
-            .insert_resource(uploads)
-            .add_systems(
-                ExtractSchedule,
-                |main: Extract<Res<GpuUploads>>, mut render: ResMut<GpuUploads>| {
-                    render.requested = main.requested;
-                },
-            )
-            .add_systems(
-                Render,
-                (|limit: Res<RenderAssetBytesPerFrameLimiter>, uploads: Res<GpuUploads>| {
-                    // An uncapped preparation pass drains the throttled asset queue.
-                    if limit
-                        .max_bytes
-                        .is_none_or(|max| limit.bytes_written.load(Ordering::Relaxed) < max)
-                    {
-                        uploads.complete.store(uploads.requested, Ordering::Release);
-                    }
-                })
-                .after(RenderSystems::PrepareMeshes),
-            );
-    }
 }
 
 /// Scene loading saturates every core preparing textures, which starved the
@@ -430,26 +409,106 @@ pub fn spawn_visuals(
         handles,
         started: None,
         scene_count,
-        cpu_ready: false,
-        upload_probe: None,
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+fn skip_car_shadow_part(material: &str) -> bool {
+    let lower = material.to_ascii_lowercase();
+    [
+        "steering",
+        "lcd",
+        "sw_",
+        "_sw",
+        "led",
+        "kers_",
+        "whitelight",
+        "cinture",
+        "blacklather",
+        "fabric",
+        "disc",
+        "decal",
+        "number",
+        "glass",
+        "polycarbonate",
+        "mirror",
+        "chrome",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+}
+
+fn opponent_interior_part(material: &str) -> bool {
+    let lower = material.to_ascii_lowercase();
+    [
+        "steering",
+        "lcd",
+        "sw_",
+        "_sw",
+        "led",
+        "kers_",
+        "whitelight",
+        "cinture",
+        "blacklather",
+        "fabric",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+}
+
+fn flat_ground_surface(material: &str) -> bool {
+    material.starts_with("ground:")
+        && !material.contains("wall")
+        && !material.contains("barrier")
+        && !material.contains("fence")
+        && !material.contains("bridge")
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn visual_ready(
     event: On<WorldInstanceReady>,
     mut commands: Commands,
     cars: Query<&CarScene>,
     options: Res<Options>,
-    children: Query<&Children>,
+    hierarchy: (
+        Query<&Children>,
+        Query<&ChildOf>,
+        Query<&Transform>,
+        Query<&bevy::gltf::GltfMeshName>,
+    ),
     nodes: Query<(&Name, &Transform)>,
     material_names: Query<&bevy::gltf::GltfMaterialName>,
     mesh_handles: Query<&Mesh3d>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    material_handles: Query<&MeshMaterial3d<StandardMaterial>>,
+    stores: (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<crate::trackside::TracksideMaterial>>,
+        ResMut<Assets<crate::scenery::FoliageMaterial>>,
+        ResMut<crate::scenery::FoliageMaterials>,
+    ),
+    mut car_shadow_cache: Local<(
+        std::collections::HashMap<
+            (AssetId<Mesh>, bool),
+            Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>)>,
+        >,
+        std::collections::HashMap<AssetId<Mesh>, Option<Handle<Mesh>>>,
+        Option<Handle<StandardMaterial>>,
+    )>,
     session: Res<Session>,
     lod_distance: Res<OpponentLodDistance>,
+    frontend: Option<Res<crate::menu::Frontend>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let (children, parents, transforms, mesh_names) = hierarchy;
+    let (
+        mut meshes,
+        mut materials,
+        mut trackside_materials,
+        mut foliage_materials,
+        mut foliage_registry,
+    ) = stores;
+    let (ref mut car_shadow_cache, ref mut car_lod2_cache, ref mut car_shadow_material) =
+        *car_shadow_cache;
     if let Ok(car) = cars.get(event.entity) {
         // Converted GEN26 rigs group the display, grips and LEDs around
         // one pivot. Only older unrigged scenes need the material fallback.
@@ -484,6 +543,8 @@ fn visual_ready(
         });
         let mut found = [false; 4];
         let mut body_found = false;
+        let mut car_shadow_builder =
+            (options.car == "gen26" && !car.shadow_only).then(crate::scenery::ShadowChunk::new);
         for entity in children.iter_descendants(event.entity) {
             if let Some(far) = car.lod.filter(|_| mesh_handles.contains(entity)) {
                 commands
@@ -516,6 +577,128 @@ fn visual_ready(
                 {
                     // Dedicated LOD silhouettes cast the sun; visible geometry receives it.
                     commands.entity(entity).insert(bevy::light::NotShadowCaster);
+                } else if options.car == "gen26" {
+                    let is_player = car.entrant == session.player;
+                    let mat_name = material_names
+                        .get(entity)
+                        .map(|n| n.0.as_str())
+                        .unwrap_or("");
+                    if !is_player && opponent_interior_part(mat_name) {
+                        commands
+                            .entity(entity)
+                            .insert((Visibility::Hidden, bevy::light::NotShadowCaster));
+                    } else {
+                        commands.entity(entity).insert(bevy::light::NotShadowCaster);
+                        if is_player
+                            && opponent_interior_part(mat_name)
+                            && !mat_name.starts_with("kers_")
+                            && !mat_name.starts_with("whitelight.")
+                            && mat_name != "whitelight"
+                        {
+                            commands.entity(entity).insert(CockpitInterior);
+                        }
+                        if !skip_car_shadow_part(mat_name) {
+                            if let (Some(builder), Ok(handle)) =
+                                (car_shadow_builder.as_mut(), mesh_handles.get(entity))
+                            {
+                                let tris = meshes
+                                    .get(handle.0.id())
+                                    .map_or(0, crate::meshes::triangle_count);
+                                let target = if is_player {
+                                    (tris / 10).clamp(64, 900)
+                                } else {
+                                    (tris / 16).clamp(48, 450)
+                                };
+                                let inset = if is_player { 0.015 } else { 0.0 };
+                                let geo = car_shadow_cache
+                                    .entry((handle.0.id(), is_player))
+                                    .or_insert_with(|| {
+                                        meshes.get(handle.0.id()).and_then(|m| {
+                                            crate::meshes::extract_shadow_geometry(
+                                                m, target, 0.08, inset,
+                                            )
+                                        })
+                                    });
+                                if let Some((positions, normals, indices)) = geo.as_ref() {
+                                    let affine = crate::scenery::world_affine(
+                                        entity,
+                                        event.entity,
+                                        &parents,
+                                        &transforms,
+                                    );
+                                    builder.append(positions, normals, indices, affine);
+                                }
+                            }
+                        }
+                        // Runtime LOD2 for distant GEN26 opponents (> ai_lod_distance),
+                        // keeping full car_lod1 detail when racing close.
+                        if !is_player {
+                            if let (Ok(handle), Ok(mat_handle)) =
+                                (mesh_handles.get(entity), material_handles.get(entity))
+                            {
+                                let tris = meshes
+                                    .get(handle.0.id())
+                                    .map_or(0, crate::meshes::triangle_count);
+                                // Keep thin overlays aligned with the painted body.
+                                if tris > 800
+                                    && meshes
+                                        .get(handle.0.id())
+                                        .is_some_and(|m| !m.has_morph_targets())
+                                    && !["decal", "number", "paint"]
+                                        .iter()
+                                        .any(|part| mat_name.contains(part))
+                                {
+                                    let target = (tris / 6).clamp(120, 3500);
+                                    let lod2 = car_lod2_cache
+                                        .entry(handle.0.id())
+                                        .or_insert_with(|| {
+                                            meshes
+                                                .get(handle.0.id())
+                                                .and_then(|m| {
+                                                    crate::meshes::simplify_mesh(
+                                                        m, target, 0.006, false,
+                                                    )
+                                                })
+                                                .map(|mut m| {
+                                                    let _ = m.compress_mesh(
+                                                        &crate::meshes::compact_compression_args(),
+                                                    );
+                                                    meshes.add(m)
+                                                })
+                                        })
+                                        .clone();
+                                    if let Some(lod2) = lod2 {
+                                        commands.entity(entity).insert((
+                                            opponent_range(false, lod_distance.0),
+                                            OpponentLod(false),
+                                        ));
+                                        let mut lod2_cmd = commands.spawn((
+                                            ChildOf(entity),
+                                            Mesh3d(lod2),
+                                            mat_handle.clone(),
+                                            Transform::IDENTITY,
+                                            bevy::light::NotShadowCaster,
+                                            opponent_range(true, lod_distance.0),
+                                            OpponentLod(true),
+                                        ));
+                                        if let Ok(mat_name) = material_names.get(entity) {
+                                            lod2_cmd.insert((
+                                                mat_name.clone(),
+                                                CarSurface {
+                                                    entrant: car.entrant,
+                                                    lod: Some("lod2"),
+                                                    compound: session.race.entrants[car.entrant]
+                                                        .car
+                                                        .setup
+                                                        .compound,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if !car.shadow_only && material_names.contains(entity) {
@@ -605,6 +788,9 @@ fn visual_ready(
                         _ => {}
                     }
                 }
+                if name.as_str() == "suspension" {
+                    commands.entity(entity).insert(Suspension(car.entrant));
+                }
                 let kind = match name.as_str() {
                     "steering_wheel" if car.entrant == session.player || options.car == "gen26" => {
                         Some(RigKind::Steering)
@@ -681,6 +867,24 @@ fn visual_ready(
                 });
             }
         }
+        if let Some(builder) = car_shadow_builder.filter(|b| !b.is_empty()) {
+            let shadow_mat = car_shadow_material
+                .get_or_insert_with(|| {
+                    materials.add(StandardMaterial {
+                        base_color: Color::BLACK,
+                        alpha_mode: AlphaMode::Opaque,
+                        unlit: true,
+                        ..default()
+                    })
+                })
+                .clone();
+            commands.entity(event.entity).with_child((
+                Mesh3d(meshes.add(builder.into_mesh())),
+                MeshMaterial3d(shadow_mat),
+                Transform::IDENTITY,
+                bevy::camera::visibility::RenderLayers::layer(PLAYER_SHADOW_LAYER),
+            ));
+        }
         if !body_found || !found.into_iter().all(|found| found) {
             error!("car {} is missing body or wheel nodes", car.entrant);
             exit.write(AppExit::error());
@@ -708,39 +912,70 @@ fn visual_ready(
                     .entity(entity)
                     .insert(crate::trackside::StartPair(pair));
             }
-            if let Ok(mesh) = mesh_handles.get(entity) {
-                if let Some(animated) = scenery.attach(material, mesh, &mut meshes) {
-                    commands.entity(entity).insert(animated);
+            if let (Ok(mesh), Ok(mat_handle)) =
+                (mesh_handles.get(entity), material_handles.get(entity))
+            {
+                if let Some((ext_mat, tag)) = scenery.attach(
+                    material,
+                    mesh,
+                    mat_handle,
+                    &materials,
+                    &mut trackside_materials,
+                ) {
+                    commands
+                        .entity(entity)
+                        .remove::<MeshMaterial3d<StandardMaterial>>()
+                        .insert((ext_mat, tag));
                 }
             }
             if material.starts_with("decal:")
-                || matches!(material, "verge" | "foothills" | "woodland" | "fans_far")
+                || flat_ground_surface(&name.0)
+                || matches!(
+                    material,
+                    "verge"
+                        | "undergrowth"
+                        | "foothills"
+                        | "woodland"
+                        | "fans_far"
+                        | "fans_static"
+                        | "fans_seat"
+                        | "fans_bank"
+                        | "race_crowd"
+                        | "race_flag"
+                        | "strip_lights"
+                        | "paddock_glass"
+                )
             {
                 commands.entity(entity).insert(bevy::light::NotShadowCaster);
             }
-            if let Some(range) = crate::trackside::crowd_range(material) {
-                commands.entity(entity).insert(range);
-                continue;
+            if matches!(material, "foothills" | "fans_far" | "woodland") {
+                commands
+                    .entity(entity)
+                    .insert(bevy::light::NotShadowReceiver);
             }
-            // Grass and shrub batches span many metres.
-            // Cull at the tile centre, leaving enough room for the tile radius.
-            let end_margin = match material {
-                "race_flag" => 275.0..370.0,
-                "verge" => 78.0..122.0,
-                "undergrowth" => 175.0..260.0,
-                "canopy" | "trunk" => 560.0..760.0,
-                "woodland" => 900.0..1250.0,
-                _ => continue,
-            };
-            commands
-                .entity(entity)
-                .insert(bevy::camera::visibility::VisibilityRange {
-                    start_margin: 0.0..0.0,
-                    end_margin,
-                    use_aabb: true,
-                });
+            if let Some(range) = crate::scenery::scenery_range(material) {
+                commands.entity(entity).insert(range);
+            }
         }
+        let surface_detail = frontend.as_ref().is_none_or(|f| f.video.surface_detail);
         commands.entity(event.entity).insert(scenery);
+        crate::scenery::build_track(
+            event.entity,
+            surface_detail,
+            &session.race.track.stations,
+            &mut commands,
+            &children,
+            &parents,
+            &transforms,
+            &material_names,
+            &mesh_names,
+            &mesh_handles,
+            &material_handles,
+            &mut meshes,
+            &mut materials,
+            &mut foliage_materials,
+            &mut foliage_registry,
+        );
     }
     commands.entity(event.entity).insert(VisualReady);
 }
@@ -764,8 +999,6 @@ pub fn check_loading(
     mut menu: ResMut<crate::menu::Frontend>,
     texture_jobs: Res<crate::textures::TextureJobs>,
     mesh_jobs: Res<crate::meshes::MeshJobs>,
-    mut uploads: ResMut<GpuUploads>,
-    cap: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
 ) {
     let Some(mut visuals) = visuals.filter(|_| !session.ready) else {
         return;
@@ -813,25 +1046,7 @@ pub fn check_loading(
         && textures
             .iter()
             .all(|id| server.is_loaded_with_dependencies(*id));
-    let had_cpu_assets = std::mem::replace(&mut visuals.cpu_ready, cpu_ready);
-    let render_ready = if !cpu_ready {
-        visuals.upload_probe = None;
-        false
-    } else if cap.is_some_and(|cap| cap.max_bytes.is_some()) {
-        // Preparation runs after Bevy publishes asset events. Wait for the
-        // next publication before probing the render-world upload budget.
-        if !had_cpu_assets {
-            return;
-        }
-        let probe = *visuals.upload_probe.get_or_insert_with(|| {
-            uploads.requested += 1;
-            uploads.requested
-        });
-        uploads.complete.load(Ordering::Acquire) >= probe
-    } else {
-        true
-    };
-    if render_ready {
+    if cpu_ready {
         session.ready = true;
         if session.screen == crate::menu::Screen::Loading {
             menu.race_started = true;
@@ -959,6 +1174,11 @@ pub fn sync_cars(
         ),
     >,
     mut drivers: Query<(&DriverMorph, &mut bevy::mesh::morph::MorphWeights)>,
+    mut suspension: Query<
+        (&Suspension, &mut bevy::mesh::morph::MorphWeights),
+        Without<DriverMorph>,
+    >,
+    mut travel: Local<Vec<[f32; 4]>>,
     mut shades: Query<
         (&crate::road::ContactShade, &mut Transform),
         (
@@ -997,12 +1217,20 @@ pub fn sync_cars(
                 bank,
             );
     }
+    travel.clear();
+    travel.resize(poses.len(), [0.; 4]);
     for (visual, mut transform) in &mut wheels {
         let pose = &poses[visual.entrant];
         let car = &session.race.entrants[visual.entrant].car;
         *transform = hub_transform(pose, car, visual.wheel, visual.rest);
+        // The Blender target raises the outer pickup by 100 mm at weight 1.
+        travel[visual.entrant][visual.wheel] =
+            (transform.translation.y - visual.rest.translation.y) / 0.1;
         // The upright has the same travel and steer. Only the rotor spins.
         transform.rotate_local_x(pose.wheels[visual.wheel] as f32);
+    }
+    for (links, mut weights) in &mut suspension {
+        weights.weights_mut().copy_from_slice(&travel[links.0]);
     }
     for (visual, mut transform) in &mut steering_wheels {
         *transform = visual.rest;
@@ -1139,10 +1367,27 @@ pub fn load_race(options: &Options) -> Result<Race, String> {
     }
     let track = Arc::new(Track::load(&track_dir)?);
     let geometry = CarGeometry::load(root.join(format!("cars/{}/car.json", options.car)))?;
-    let field_spec = Arc::new(
-        CarSpec::for_era(&options.car, &geometry)
-            .ok_or_else(|| format!("unknown car {}", options.car))?,
-    );
+    let mut spec = CarSpec::for_era(&options.car, &geometry)
+        .ok_or_else(|| format!("unknown car {}", options.car))?;
+    if options.engine_only && options.host.is_none() && options.join.is_none() {
+        if let Some(hybrid) = spec.hybrid.take() {
+            spec.engine.max_power += hybrid.mguk_power;
+        }
+    }
+    let field_spec = Arc::new(spec);
+    let seed = if options.benchmark.is_some()
+        || options.frames.is_some()
+        || std::env::var_os("F1_DETERMINISTIC").is_some()
+        || cfg!(test)
+    {
+        options.benchmark_seed
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    };
+    let mut personalities = racecraft_sim::rng::Rng::new(seed);
     let teams = crate::teams::Teams::load(root)?;
     let identities = teams.field(options)?;
     // Grid: the player starts in the requested slot among the AI field.
@@ -1178,49 +1423,113 @@ pub fn load_race(options: &Options) -> Result<Race, String> {
                 assists: Assists::default(),
                 ai: Some(DriverProfile {
                     pace,
-                    aggression: 0.35 + 0.08 * (index % 6) as f64,
-                    consistency: 0.88 + 0.02 * (index % 5) as f64,
+                    aggression: 0.25 + 0.65 * personalities.next_f64(),
+                    consistency: 0.84 + 0.15 * personalities.next_f64(),
                 }),
                 human_slot: 0,
                 livery: [1.0, 1.0, 1.0],
             }
         })
         .collect();
-    let mut race = Race::new(track.clone(), entrants, options.laps, 0x5EED);
+    let mut race = Race::new(track.clone(), entrants, options.laps, seed);
     race.set_ai_power(options.ai_power);
     race.set_ai_style(options.ai_style);
     Ok(race)
 }
 
-/// Keep the local helmet out of the eye camera; restore it in external views.
+/// Keep the local helmet out of the eye camera and hide deep cockpit-only
+/// interior meshes in Chase view; restore both whenever the camera switches.
 pub fn helmet_visibility(
     session: Res<Session>,
-    mut helmets: Query<(&DriverHelmet, &mut Visibility)>,
+    mut helmets: Query<(&DriverHelmet, &mut Visibility), Without<CockpitInterior>>,
+    mut interiors: Query<&mut Visibility, (With<CockpitInterior>, Without<DriverHelmet>)>,
     mut bodies: Query<(&DriverBody, &mut Mesh3d)>,
 ) {
+    let cockpit = session.camera.mode == crate::camera::Mode::Cockpit;
+    let chase = session.camera.mode == crate::camera::Mode::Chase;
     for (body, mut mesh) in &mut bodies {
-        let wanted = if session.camera.mode == crate::camera::Mode::Cockpit {
-            &body.cockpit
-        } else {
-            &body.full
-        };
+        let wanted = if cockpit { &body.cockpit } else { &body.full };
         if mesh.0 != *wanted {
             mesh.0 = wanted.clone();
         }
     }
     for (helmet, mut visibility) in &mut helmets {
-        *visibility =
-            if helmet.0 == session.player && session.camera.mode == crate::camera::Mode::Cockpit {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            };
+        let wanted = if helmet.0 == session.player && cockpit {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        visibility.set_if_neq(wanted);
+    }
+    let interior_vis = if chase {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut visibility in &mut interiors {
+        visibility.set_if_neq(interior_vis);
     }
 }
 
 #[cfg(test)]
 mod rig_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires converted F1_TEST_ASSETS"]
+    fn spa_grid_uses_the_selected_powertrain() {
+        let mut options = Options::parse(
+            ["--engine-only", "--opponents", "3", "--grid", "1"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        options.assets = std::env::var_os("F1_TEST_ASSETS").unwrap().into();
+        for engine_only in [true, false] {
+            options.engine_only = engine_only;
+            let mut race = load_race(&options).unwrap();
+            assert_eq!(race.entrants.len(), 4);
+            let mut clipped = 0;
+            let mut regenerated = 0;
+            let mut harvested = 0;
+            let mut opened = false;
+            for e in &race.entrants {
+                assert_eq!(
+                    e.car.spec.engine.max_power,
+                    if engine_only { 740_000. } else { 390_000. }
+                );
+                assert_eq!(e.car.spec.hybrid.is_none(), engine_only);
+                assert!(e.car.spec.aero.active.is_some());
+            }
+            for _ in 0..360 * 165 {
+                race.step(&[]);
+                for e in &race.entrants[1..] {
+                    let battery = e.car.battery;
+                    opened |= e.car.active_aero.straight;
+                    if engine_only {
+                        assert_eq!(battery, default());
+                    } else {
+                        assert!((0.0..=4.0e6).contains(&battery.energy));
+                        assert!(battery.lap_harvest <= 9.0e6);
+                        if battery.power < 0. {
+                            if battery.mode == racecraft_sim::hybrid::DeployMode::Harvest {
+                                harvested += 1;
+                            } else if battery.clipping {
+                                clipped += 1;
+                            } else {
+                                regenerated += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!("engine_only={engine_only} clipped={clipped} recovered={regenerated} harvest={harvested}");
+            assert!(opened);
+            if !engine_only {
+                assert!(regenerated > 0 && clipped > 0 && harvested > 0);
+            }
+        }
+    }
+
     #[test]
     fn cockpit_suit_keeps_glove_morph_indices_and_the_external_mesh() {
         let mut suit = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());

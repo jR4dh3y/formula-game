@@ -310,10 +310,22 @@ fn gen26_only_rotors_spin_while_all_four_uprights_follow_travel() {
             (wheel, upright)
         })
         .collect();
+    let links = app
+        .world_mut()
+        .spawn((
+            assets::Suspension(0),
+            bevy::mesh::morph::MorphWeights::new(vec![0.; 4], None).unwrap(),
+        ))
+        .id();
     app.update();
     for (i, (wheel, upright)) in pairs.into_iter().enumerate() {
         let rotor = app.world().get::<Transform>(wheel).unwrap();
         let fixed = app.world().get::<Transform>(upright).unwrap();
+        let weights = app
+            .world()
+            .get::<bevy::mesh::morph::MorphWeights>(links)
+            .unwrap();
+        assert!((weights.weights()[i] * 0.1 - (fixed.translation.y - 0.3542)).abs() < 1e-6);
         assert_eq!(rotor.translation, fixed.translation);
         assert!(rotor.rotation.abs_diff_eq(
             fixed.rotation * Quat::from_rotation_x(1.8 + i as f32 * 0.2),
@@ -606,7 +618,7 @@ fn menu_click(
 ) {
     use bevy_egui::egui::{Event, Modifiers, PointerButton};
     let control = if !frontend.widgets.contains_key(name)
-        && matches!(name, "Driving assistance" | "Track" | "Interface")
+        && matches!(name, "Driver assists" | "Race setup" | "Race HUD")
     {
         probe.navigation = Some(name.into());
         "settings-navigation"
@@ -744,7 +756,7 @@ fn menu_probe(
                     .any(|c| c.id == track && c.unavailable.is_none()));
             }
             menu_snapshot(&mut commands, &mut probe, "main-menu");
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 1;
             probe.ticks = 0;
         }
@@ -762,14 +774,14 @@ fn menu_probe(
             assert_eq!(frontend.corner_braking, 1.);
             assert!(frontend.aids.automatic_gears);
             menu_snapshot(&mut commands, &mut probe, "driving-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 3;
             probe.ticks = 0;
         }
         3 if probe.ticks > 12 => {
             assert!(frontend.tab == menu::Tab::Track);
             choose_menu_case(&mut frontend, probe.case);
-            menu_click(&mut probe, &mut inputs, &frontend, "Interface");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race HUD");
             probe.stage = 14;
             probe.ticks = 0;
         }
@@ -798,7 +810,7 @@ fn menu_probe(
             if probe.case == 0 {
                 menu_snapshot(&mut commands, &mut probe, "hud-settings");
             }
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 17;
             probe.ticks = 0;
         }
@@ -872,7 +884,7 @@ fn menu_probe(
         7 if probe.ticks > 12 => {
             assert_eq!(session.screen, menu::Screen::Paused);
             assert!(session.paused);
-            menu_click(&mut probe, &mut inputs, &frontend, "Driving assistance");
+            menu_click(&mut probe, &mut inputs, &frontend, "Driver assists");
             probe.stage = 8;
             probe.ticks = 0;
         }
@@ -893,7 +905,7 @@ fn menu_probe(
             assert_eq!(session.corner_braking, 0.);
             assert!(!session.show_racing_line);
             menu_snapshot(&mut commands, &mut probe, "pause-aids");
-            menu_click(&mut probe, &mut inputs, &frontend, "Track");
+            menu_click(&mut probe, &mut inputs, &frontend, "Race setup");
             probe.stage = 11;
             probe.ticks = 0;
         }
@@ -923,7 +935,6 @@ fn menu_probe(
 fn rendered_game_flows() {
     let root = std::env::var("F1_TEST_ASSETS").expect("set F1_TEST_ASSETS to generated assets");
     let size = std::env::var("F1_TEST_SIZE").unwrap_or_else(|_| "1280x720".into());
-    // F1_TEST_CAR=gen22 runs the same flow with the modern car's live wheel LCD.
     let car = std::env::var("F1_TEST_CAR").unwrap_or_else(|_| "gen26".into());
     let options = Options::parse(
         [
@@ -1004,7 +1015,11 @@ fn probe_assertions(
     wheels: Query<&assets::WheelVisual>,
     steering_wheels: Query<(&assets::SteeringWheelVisual, &Transform)>,
     rig_parts: Query<(&assets::RigPart, &Transform)>,
-    drivers: Query<&bevy::mesh::morph::MorphWeights, With<assets::DriverMorph>>,
+    drivers: Query<(
+        &assets::DriverMorph,
+        &Name,
+        &bevy::mesh::morph::MorphWeights,
+    )>,
     paddles: Query<(), With<assets::Paddle>>,
     bodies: Query<&assets::CarVisual>,
     meshes: Query<&Mesh3d>,
@@ -1061,30 +1076,35 @@ fn probe_assertions(
                         .count()
                     >= 1
             );
-            let has_distant_lod = session.identities.iter().any(Option::is_some)
-                && std::path::Path::new(&std::env::var("F1_TEST_ASSETS").unwrap())
-                    .join("cars/gen22/car_lod2.glb")
-                    .is_file();
-            let has_shadow_proxy = session.identities.iter().any(Option::is_some);
-            let visual_count = session.race.entrants.len()
-                + usize::from(has_shadow_proxy)
-                + if has_distant_lod {
-                    2 * (session.race.entrants.len() - 1)
-                } else {
-                    0
-                };
-            assert_eq!(wheels.iter().count(), visual_count * 4);
+            // GEN26 builds shadow geometry directly from each entrant's mesh.
+            // The proxy has no additional wheel rig.
+            assert_eq!(wheels.iter().count(), session.race.entrants.len() * 4);
             assert_eq!(bodies.iter().count(), session.race.entrants.len());
             if !session.rig.driver_poses.is_empty() {
-                // Exercise the real GLB loader and scene tagging for both LODs.
-                assert_eq!(drivers.iter().count(), 2);
-                assert_eq!(paddles.iter().count(), 2);
-                for weights in &drivers {
+                // Opponents can use different teams and driver morph layouts.
+                let player: Vec<_> = drivers
+                    .iter()
+                    .filter(|(driver, _, _)| driver.0 == session.player)
+                    .collect();
+                assert_eq!(player.len(), 2);
+                // GEN26 has no separate hinged paddle nodes.
+                let rig = &session.rig.paddles;
+                let expected = usize::from(rig.up_angle != 0.) + usize::from(rig.down_angle != 0.);
+                assert_eq!(paddles.iter().count(), expected);
+                for (_, name, weights) in player {
+                    // GEN26's suit carries two rigid grip bases. Its helmet
+                    // retains the three shift and DRS channels from the bake.
+                    let extra = match (session.rig.rigid_grips, name.as_str()) {
+                        (true, "driver") => 2,
+                        (true, "helmet") => 3,
+                        _ => {
+                            session.rig.driver_shift_poses.len()
+                                + usize::from(session.rig.driver_drs_pose.is_some())
+                        }
+                    };
                     assert_eq!(
                         weights.weights().len(),
-                        session.rig.driver_poses.len()
-                            + session.rig.driver_shift_poses.len()
-                            + usize::from(session.rig.driver_drs_pose.is_some())
+                        session.rig.driver_poses.len() + extra
                     );
                 }
             }

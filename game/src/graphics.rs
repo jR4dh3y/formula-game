@@ -52,15 +52,6 @@ impl Quality {
         }
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Low => "120 m shadows · Fewer details · Mirrors and particles off",
-            Self::Medium => "240 m shadows · Live mirrors · Detailed road and sky",
-            Self::High => "320 m shadows · Deeper contact shadows · Denser smoke and sparks",
-            Self::Ultra => "480 m shadows · More detailed distant cars · Highest particle count",
-        }
-    }
-
     /// Every detailed setting for this preset.
     pub fn video(self) -> Video {
         use Quality::*;
@@ -194,7 +185,7 @@ impl ShadowFilter {
         match self {
             Self::Hard => "Hard",
             Self::Soft => "Soft",
-            Self::Temporal => "Soft (temporal)",
+            Self::Temporal => "Temporal",
         }
     }
 }
@@ -211,7 +202,7 @@ impl TextureDetail {
     pub const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Full => "Full (6 GB+ video memory)",
+            Self::Full => "Full",
             Self::Half => "Half",
             Self::Quarter => "Quarter",
         }
@@ -247,7 +238,7 @@ impl ToneMap {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcesFitted => "ACES (default)",
+            Self::AcesFitted => "ACES",
             Self::AgX => "AgX",
             Self::TonyMcMapface => "Tony McMapface",
             Self::BlenderFilmic => "Blender Filmic",
@@ -556,7 +547,7 @@ pub fn apply(
             camera.insert(ContrastAdaptiveSharpening {
                 enabled: true,
                 sharpening_strength: video.sharpening,
-                denoise: false,
+                denoise: true,
             });
         }
         if let Some(quality_level) = video.ambient_occlusion() {
@@ -642,7 +633,7 @@ pub fn apply(
 
 /// Frames the sky lighting must be generated with every pipeline ready before
 /// it is frozen. Covers pipelined rendering's one-frame lag with margin.
-const ENVIRONMENT_SETTLE_FRAMES: u32 = 8;
+const ENVIRONMENT_SETTLE_FRAMES: u32 = 3;
 
 /// Consecutive rendered frames with no pipeline still compiling, shared from
 /// the render world.
@@ -660,7 +651,7 @@ impl Plugin for StaticSkyLighting {
             app.add_systems(Last, trace_frames);
         }
         app.insert_resource(settled.clone())
-            .add_systems(Update, freeze_sky_lighting.after(apply));
+            .add_systems(Update, freeze_sky_lighting.after(crate::sky::update));
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render_app.insert_resource(settled).add_systems(
                 bevy::render::Render,
@@ -682,45 +673,52 @@ fn track_pipelines(
     }
 }
 
-type SkyCameras<'w, 's> = Query<
+type GeneratingProbes<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        Option<Ref<'static, bevy::light::GeneratedEnvironmentMapLight>>,
+        Ref<'static, bevy::light::GeneratedEnvironmentMapLight>,
+        &'static bevy::light::EnvironmentMapLight,
+        Has<crate::sky::ProbeWarmup>,
     ),
-    (
-        With<Camera3d>,
-        With<bevy::light::Skybox>,
-        Without<crate::mirrors::MirrorCamera>,
-    ),
+    Or<(
+        With<crate::sky::ProbeWarmup>,
+        With<bevy_egui::PrimaryEguiContext>,
+    )>,
 >;
 
 fn freeze_sky_lighting(
     mut commands: Commands,
     settled: Res<PipelinesSettled>,
-    cameras: SkyCameras,
-    sun: Query<(), (With<DirectionalLight>, Changed<Transform>)>,
+    probes: GeneratingProbes,
     session: Res<crate::Session>,
+    mut storm: Option<ResMut<crate::sky::Storm>>,
     mut generated_frames: Local<u32>,
 ) {
-    if !sun.is_empty() {
+    if !session.ready
+        || probes.is_empty()
+        || probes.iter().any(|(_, light, _, _)| light.is_changed())
+    {
         *generated_frames = 0;
+        return;
     }
-    for (camera, generating) in &cameras {
-        if generating.is_none() || !session.ready {
-            *generated_frames = 0;
-            continue;
+    *generated_frames += 1;
+    let ready = settled.0.load(std::sync::atomic::Ordering::Relaxed);
+    if *generated_frames <= ENVIRONMENT_SETTLE_FRAMES || ready <= ENVIRONMENT_SETTLE_FRAMES {
+        return;
+    }
+    for (entity, source, baked, warmup) in &probes {
+        if let Some(storm) = storm.as_deref_mut() {
+            storm
+                .env_cache
+                .insert(source.environment_map.id(), baked.clone());
         }
-        if generating.as_ref().is_some_and(|light| light.is_changed()) {
-            *generated_frames = 0;
-        }
-        *generated_frames += 1;
-        let ready = settled.0.load(std::sync::atomic::Ordering::Relaxed);
-        if *generated_frames > ENVIRONMENT_SETTLE_FRAMES && ready > ENVIRONMENT_SETTLE_FRAMES {
-            // Keeps the generated EnvironmentMapLight textures; only stops refiltering.
+        if warmup {
+            commands.entity(entity).despawn();
+        } else {
             commands
-                .entity(camera)
+                .entity(entity)
                 .remove::<bevy::light::GeneratedEnvironmentMapLight>();
         }
     }
@@ -749,7 +747,23 @@ fn trace_frames(
     let file = file.get_or_insert_with(|| {
         std::fs::File::create(std::env::var_os("F1_VISUAL_TRACE").unwrap()).unwrap()
     });
-    let value = serde_json::json!({"elapsed":time.elapsed_secs_f64(),"dt_ms":time.delta_secs_f64()*1000.,"pipelines_settled_frames":frames_ready,"image_events":uploads,"particles":particles.iter().count(),"sparks":particles.iter().filter(|particle| particle.is_spark()).count(),"speed":session.race.entrants[session.player].car.speed(),"race_time":session.race.time});
+    let mut sparks = 0;
+    let mut smoke = 0;
+    for particle in &particles {
+        sparks += usize::from(particle.is_spark());
+        smoke += usize::from(particle.is_smoke());
+    }
+    let value = serde_json::json!({
+        "elapsed": time.elapsed_secs_f64(),
+        "dt_ms": time.delta_secs_f64() * 1000.,
+        "pipelines_settled_frames": frames_ready,
+        "image_events": uploads,
+        "particles": particles.iter().len(),
+        "sparks": sparks,
+        "smoke": smoke,
+        "speed": session.race.entrants[session.player].car.speed(),
+        "race_time": session.race.time,
+    });
     writeln!(file, "{value}").unwrap();
 }
 

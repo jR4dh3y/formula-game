@@ -26,7 +26,7 @@ impl Progress {
         std::fs::rename(tmp, path)?;
         Ok(())
     }
-    fn level(&self) -> u64 {
+    pub(crate) fn level(&self) -> u64 {
         1 + self.xp / 2000
     }
 }
@@ -198,6 +198,7 @@ pub struct Run {
     resume: f32,
     held: f32,
     settled: bool,
+    show_points: bool,
     earned: u64,
     breakdown: Vec<(String, u64)>,
     error: Option<String>,
@@ -214,27 +215,37 @@ impl Run {
     pub(crate) fn resuming(&self) -> bool {
         self.resume > 0.
     }
+    pub(crate) fn start(&mut self, race: &Race) {
+        self.initial = Some(race.clone());
+        self.last_tick = race.tick;
+        self.score = Score {
+            clean_sector: true,
+            clean_lap: true,
+            ..default()
+        };
+        self.history.clear();
+        self.breakdown.clear();
+        self.earned = 0;
+        self.settled = false;
+        self.show_points = false;
+        self.resume = 0.;
+        self.held = 0.;
+        self.restart = false;
+        self.next = false;
+    }
     pub fn sample(&mut self, session: &Session, options: &Options, rewind: bool) {
         if !offline(options) {
             return;
         }
-        if self.initial.is_none() || session.race.tick <= self.last_tick {
-            self.initial = Some(session.race.clone());
-            self.score = Score {
-                clean_sector: true,
-                clean_lap: true,
-                ..default()
-            };
-            self.history.clear();
-            self.settled = false;
+        if self.initial.is_none() || session.race.tick < self.last_tick {
+            self.start(&session.race);
+        }
+        if self.settled {
+            return;
         }
         self.last_tick = session.race.tick;
         self.score.tick(session);
-        if rewind
-            && options.frames.is_none()
-            && session.race.tick.is_multiple_of(180)
-            && !self.settled
-        {
+        if rewind && options.frames.is_none() && session.race.tick.is_multiple_of(180) {
             self.history.push_back(Snapshot {
                 race: session.race.clone(),
                 score: self.score.clone(),
@@ -300,8 +311,8 @@ fn jump(session: &mut Session, race: Race) {
 pub fn update(
     mut run: ResMut<Run>,
     mut session: ResMut<Session>,
-    options: Res<Options>,
-    frontend: Res<Frontend>,
+    mut options: ResMut<Options>,
+    mut frontend: ResMut<Frontend>,
     input: (Res<ButtonInput<KeyCode>>, Query<&Gamepad>, Res<Time>),
     online: Option<Res<crate::online::Online>>,
 ) {
@@ -310,6 +321,36 @@ pub fn update(
     }
     let (keys, pads, time) = input;
     run.load(&options);
+    if matches!(session.screen, Screen::Loading | Screen::Main) {
+        return;
+    }
+    if run.settled && session.screen == Screen::Racing {
+        if keys.just_pressed(KeyCode::Escape)
+            || pads.iter().any(|p| p.just_pressed(GamepadButton::East))
+        {
+            frontend.leave_race(&mut session);
+            return;
+        }
+        if keys.just_pressed(KeyCode::ArrowLeft)
+            || pads
+                .iter()
+                .any(|p| p.just_pressed(GamepadButton::LeftTrigger))
+        {
+            run.show_points = false;
+        }
+        if keys.just_pressed(KeyCode::ArrowRight)
+            || pads
+                .iter()
+                .any(|p| p.just_pressed(GamepadButton::RightTrigger))
+        {
+            run.show_points = true;
+        }
+        if keys.just_pressed(KeyCode::Enter)
+            || pads.iter().any(|p| p.just_pressed(GamepadButton::South))
+        {
+            run.restart = true;
+        }
+    }
     if !session.ready {
         return;
     }
@@ -321,7 +362,7 @@ pub fn update(
         session.paused = run.resume > 0. || session.screen != Screen::Racing;
     }
     let available = options.frames.is_none();
-    if available && session.screen == Screen::Racing {
+    if available && session.screen == Screen::Racing && !run.settled {
         let rewind = keys.just_pressed(KeyCode::KeyZ)
             || pads
                 .iter()
@@ -359,24 +400,32 @@ pub fn update(
     if available && (run.restart || run.next) {
         if let Some(mut race) = run.initial.clone() {
             if run.next {
-                race.laps += 1;
+                race.laps = (race.laps + 1).min(30);
+                frontend.draft.laps = race.laps;
+                options.laps = race.laps;
             }
             race.entrants[session.player].car.assists = frontend.aids;
-            jump(&mut session, race.clone());
-            run.last_tick = session.race.tick;
+            let held = run.held.min(0.);
+            run.start(&race);
+            run.held = held;
+            jump(&mut session, race);
             session.paused = false;
-            run.initial = Some(race);
-            run.history.clear();
-            run.score = Score {
-                clean_sector: true,
-                clean_lap: true,
-                ..default()
-            };
-            run.settled = false;
-            run.resume = 0.;
         }
         run.restart = false;
         run.next = false;
+    }
+    if session.race.phase == Phase::Finished {
+        session.paused = true;
+        if !run.settled
+            && session.race.entrants[session.player]
+                .timing
+                .finish_time
+                .is_none()
+        {
+            run.settled = true;
+            run.breakdown.clear();
+            run.earned = 0;
+        }
     }
     if !run.settled
         && session.race.entrants[session.player]
@@ -403,10 +452,17 @@ pub fn update(
             ),
             ("Banked driving points".into(), run.score.banked),
             ("Aid bonus".into(), bonus),
-            ("Race distance".into(), session.race.laps as u64 * 100),
+            (
+                "Laps completed".into(),
+                session.race.entrants[session.player].timing.laps_completed as u64 * 100,
+            ),
         ];
         run.earned = run.breakdown.iter().map(|(_, n)| n).sum();
         run.progress.xp += run.earned;
+        if available && session.race.phase == Phase::Finishing {
+            let player = session.player;
+            session.race.ai_takeover(player);
+        }
         if let Some(best) = session.race.entrants[session.player].timing.best_lap {
             let key = format!("{}/{}", options.track, options.car);
             let old = run.progress.best.entry(key).or_insert(best);
@@ -419,108 +475,333 @@ pub fn update(
         }
     }
 }
+fn classification(race: &Race, index: usize) -> String {
+    let t = &race.entrants[index].timing;
+    let Some(finish) = t.finish_time else {
+        return if race.phase == Phase::Finished {
+            "DNF".into()
+        } else {
+            "Racing".into()
+        };
+    };
+    let leader = &race.entrants[race.order()[0]].timing;
+    let down = leader.laps_completed.saturating_sub(t.laps_completed);
+    match (down, leader.finish_time) {
+        (0, Some(first)) if index != race.order()[0] => format!("+{:.3}", (finish - first).max(0.)),
+        (0, _) => crate::hud::format_time(finish),
+        (1, _) => "+1 lap".into(),
+        (laps, _) => format!("+{laps} laps"),
+    }
+}
+
+fn standings(ui: &mut egui::Ui, session: &Session) {
+    use crate::menu::{DIM, RED, WELL};
+    use egui::{Color32, RichText};
+    let race = &session.race;
+    let fastest = race
+        .entrants
+        .iter()
+        .filter_map(|e| e.timing.best_lap)
+        .min_by(f64::total_cmp);
+    let width = ui.available_width();
+    let wide = width > 680.;
+    let lap = width > 410.;
+    let pos = if wide { 60. } else { 36. };
+    let time = if wide { 136. } else { 96. };
+    let team = if wide { width * 0.22 } else { 0. };
+    let driver = width - pos - time * if lap { 2. } else { 1. } - team - 18.;
+    let row = |ui: &mut egui::Ui, entry: Option<(usize, usize)>| {
+        let me = entry.is_some_and(|(_, i)| i == session.player);
+        let fill = if me {
+            Color32::from_rgb(79, 27, 37)
+        } else if entry.is_some_and(|(n, _)| n % 2 == 0) {
+            WELL
+        } else {
+            Color32::TRANSPARENT
+        };
+        let ink = if entry.is_some() { Color32::WHITE } else { DIM };
+        egui::Frame::new()
+            .fill(fill)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.horizontal(|ui| {
+                    let mut cell = |w: f32, label: &str, color| {
+                        let text = RichText::new(label)
+                            .size(if wide { 17. } else { 15. })
+                            .color(color);
+                        ui.add_sized(
+                            [w, 28.],
+                            egui::Label::new(if me { text.strong() } else { text }).truncate(),
+                        );
+                    };
+                    if let Some((n, i)) = entry {
+                        let e = &race.entrants[i];
+                        cell(
+                            pos,
+                            &format!("{}", n + 1),
+                            if me {
+                                Color32::from_rgb(255, 149, 155)
+                            } else {
+                                DIM
+                            },
+                        );
+                        let name = if me {
+                            format!("You  /  {}", e.name)
+                        } else {
+                            e.name.clone()
+                        };
+                        cell(driver, &name, ink);
+                        if wide {
+                            cell(
+                                team,
+                                session
+                                    .identities
+                                    .get(i)
+                                    .and_then(Option::as_ref)
+                                    .map_or("—", |id| id.team_short.as_str()),
+                                DIM,
+                            );
+                        }
+                        if lap {
+                            let best = e.timing.best_lap;
+                            let tint = if best.is_some() && best == fastest {
+                                Color32::from_rgb(220, 151, 255)
+                            } else {
+                                ink
+                            };
+                            cell(
+                                time,
+                                &best
+                                    .map(crate::hud::format_time)
+                                    .unwrap_or_else(|| "—".into()),
+                                tint,
+                            );
+                        }
+                        cell(time, &classification(race, i), ink);
+                    } else {
+                        cell(pos, "Pos", ink);
+                        cell(driver, "Driver", ink);
+                        if wide {
+                            cell(team, "Team", ink);
+                        }
+                        if lap {
+                            cell(time, "Best lap", ink);
+                        }
+                        cell(time, "Time / gap", ink);
+                    }
+                });
+            })
+            .response
+    };
+    ui.spacing_mut().item_spacing.y = 2.;
+    row(ui, None);
+    for (rank, &i) in race.order().iter().enumerate() {
+        let r = row(ui, Some((rank, i)));
+        if i == session.player {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(r.rect.min, egui::vec2(3., r.rect.height())),
+                0.,
+                RED,
+            );
+        }
+    }
+}
+
+fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: &mut Frontend) {
+    use crate::menu::{BACKDROP, DIM, HOUSING, RED};
+    use egui::{Color32, RichText};
+    let rect = ctx.content_rect();
+    let mut root = egui::Ui::new(
+        ctx.clone(),
+        "results".into(),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(rect),
+    );
+    let small = rect.width() < 670. || rect.height() < 570.;
+    let margin = if small { 10 } else { 24 };
+    let race = &session.race;
+    let t = &race.entrants[session.player].timing;
+    let finished = t.finish_time.is_some();
+    let outcome = if finished {
+        format!(
+            "P{}  /  {}",
+            race.position_of(session.player),
+            race.entrants.len()
+        )
+    } else {
+        "DNF".into()
+    };
+    let pending = race
+        .entrants
+        .iter()
+        .filter(|e| e.timing.finish_time.is_none())
+        .count();
+    let mut leave = false;
+    egui::Panel::bottom("results-actions")
+        .exact_size(68.)
+        .frame(egui::Frame::new().fill(BACKDROP).inner_margin(10))
+        .show(&mut root, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let w = ((ui.available_width() - 16.) / 3.).min(220.);
+                let extra = format!("{} laps", race.laps + 1);
+                ui.add_space(((ui.available_width() - 3. * w - 16.) / 2.).max(0.));
+                let button = |label: &str, fill| {
+                    egui::Button::new(RichText::new(label).strong())
+                        .min_size(egui::vec2(w, 44.))
+                        .fill(fill)
+                };
+                if ui
+                    .add(button(
+                        if small {
+                            "Race again"
+                        } else {
+                            "Race again  ·  Enter / A"
+                        },
+                        RED,
+                    ))
+                    .clicked()
+                {
+                    run.restart = true;
+                }
+                if ui
+                    .add_enabled(race.laps < 30, button(&format!("Race {extra}"), HOUSING))
+                    .clicked()
+                {
+                    run.next = true;
+                }
+                leave = ui
+                    .add(button(
+                        if small {
+                            "Main menu"
+                        } else {
+                            "Main menu  ·  Esc / B"
+                        },
+                        HOUSING,
+                    ))
+                    .clicked();
+            });
+        });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BACKDROP).inner_margin(margin))
+        .show(&mut root, |ui| {
+            let width = ui.available_width().min(1140.);
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let result = if !finished {
+                            "Did not finish"
+                        } else if race.phase == Phase::Finished {
+                            "Race results"
+                        } else {
+                            "Provisional results"
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{outcome}   ·   {}   ·   {result}",
+                                race.track.name
+                            ))
+                            .size(if small { 19. } else { 24. })
+                            .strong()
+                            .color(Color32::WHITE),
+                        );
+                        if race.phase != Phase::Finished {
+                            ui.colored_label(DIM, format!("{pending} still racing"));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(best) = t.best_lap {
+                                ui.label(format!("Best lap   {}", crate::hud::format_time(best)));
+                            }
+                            if !small {
+                                ui.label(format!("Laps   {} / {}", t.laps_completed, race.laps));
+                            }
+                            ui.label(
+                                RichText::new(format!("+{} XP", run.earned))
+                                    .strong()
+                                    .color(Color32::from_rgb(103, 232, 183)),
+                            );
+                            if !run.show_points {
+                                ui.label(format!("Level {}", run.progress.level()));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut run.show_points, false, "Standings")
+                                .on_hover_text("Left arrow / LB");
+                            ui.selectable_value(&mut run.show_points, true, "Points & progress")
+                                .on_hover_text("Right arrow / RB");
+                        });
+                        if let Some(error) = &run.error {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt(("finish", run.show_points))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if run.show_points {
+                                    crate::menu::housing().show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let xp = run.progress.xp % 2000;
+                                        crate::hud::progress(
+                                            ui,
+                                            &format!(
+                                                "Level {}    ·    {xp} / 2000 XP",
+                                                run.progress.level()
+                                            ),
+                                            xp as f32 / 2000.,
+                                            Color32::from_rgb(103, 232, 183),
+                                        );
+                                        ui.separator();
+                                        for (label, n) in &run.breakdown {
+                                            ui.horizontal(|ui| {
+                                                ui.label(label);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.strong(format!("+{n} XP"));
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        if !finished {
+                                            ui.label("Race XP    0");
+                                        }
+                                    });
+                                } else {
+                                    standings(ui, session);
+                                }
+                            });
+                    },
+                );
+            });
+        });
+    if leave {
+        frontend.leave_race(session);
+    }
+}
+
 pub fn ui(
     mut contexts: EguiContexts,
     mut run: ResMut<Run>,
     mut session: ResMut<Session>,
     options: Res<Options>,
-    frontend: Res<Frontend>,
+    mut frontend: ResMut<Frontend>,
     online: Option<Res<crate::online::Online>>,
 ) -> Result {
     if !offline(&options) || online.as_ref().is_some_and(|o| o.active()) {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
-    if session.screen == Screen::Main && frontend.launched {
-        egui::Window::new("Driver record")
-            .anchor(egui::Align2::RIGHT_TOP, [-16., 70.])
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Level {}  •  {} / 2000 XP",
-                    run.progress.level(),
-                    run.progress.xp % 2000
-                ));
-                if let Some(best) = run
-                    .progress
-                    .best
-                    .get(&format!("{}/{}", options.track, options.car))
-                {
-                    ui.label(format!("Personal lap {}", crate::hud::format_time(*best)));
-                }
-            });
-    }
-    if session.screen == Screen::Paused {
-        egui::Window::new("Go again")
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-16., -100.])
-            .show(ctx, |ui| {
-                if ui.button("Restart race").clicked() {
-                    run.restart = true;
-                }
-                if ui.button("Next: one more lap").clicked() {
-                    run.next = true;
-                }
-            });
-    }
     if session.screen != Screen::Racing || !session.ready {
         return Ok(());
     }
     if run.settled {
-        egui::Window::new("RACE COMPLETE")
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
-            .resizable(false)
-            .default_width(350.)
-            .show(ctx, |ui| {
-                for (label, points) in &run.breakdown {
-                    ui.label(format!("{label}    +{points} XP"));
-                }
-                if let Some(best) = session.race.entrants[session.player].timing.best_lap {
-                    ui.label(format!("Best lap {}", crate::hud::format_time(best)));
-                }
-                ui.separator();
-                ui.label(if session.race.phase == Phase::Finished {
-                    "RESULTS"
-                } else {
-                    "PROVISIONAL: others still finishing"
-                });
-                egui::ScrollArea::vertical()
-                    .max_height(240.)
-                    .show(ui, |ui| {
-                        for (rank, &index) in session.race.order().iter().enumerate() {
-                            let entrant = &session.race.entrants[index];
-                            let best = entrant
-                                .timing
-                                .best_lap
-                                .map(crate::hud::format_time)
-                                .unwrap_or_else(|| "-:--.---".into());
-                            ui.label(format!("P{}  {}  {}", rank + 1, entrant.name, best));
-                        }
-                    });
-                ui.separator();
-                ui.heading(format!(
-                    "+{} XP • Level {}",
-                    run.earned,
-                    run.progress.level()
-                ));
-                ui.add(
-                    egui::ProgressBar::new((run.progress.xp % 2000) as f32 / 2000.)
-                        .text(format!("{} / 2000 XP", run.progress.xp % 2000)),
-                );
-                if let Some(error) = &run.error {
-                    ui.label(error);
-                }
-                if ui.button("Race again").clicked() {
-                    run.restart = true;
-                }
-                if ui.button("Next: one more lap").clicked() {
-                    run.next = true;
-                }
-                if ui.button("Menu").clicked() {
-                    session.screen = Screen::Main;
-                    session.paused = true;
-                }
-            });
+        results(ctx, &mut run, &mut session, &mut frontend);
     } else if run.score.notice().is_some() || run.held > 0. || run.resume > 0. {
         egui::Area::new("driving-rewards".into())
             .anchor(
@@ -549,7 +830,12 @@ pub fn ui(
                         }
                     }
                     if run.held > 0. {
-                        ui.add(egui::ProgressBar::new(run.held / 1.5).text("Hold to restart"));
+                        crate::hud::progress(
+                            ui,
+                            "Hold to restart",
+                            run.held / 1.5,
+                            egui::Color32::from_rgb(255, 184, 38),
+                        );
                     }
                     if run.resume > 0. {
                         ui.label(format!("Resume in {:.0}", run.resume.ceil()));
@@ -562,6 +848,87 @@ pub fn ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn finish_app() -> App {
+        let mut session = crate::tests::session();
+        session.ready = true;
+        let mut run = Run::default();
+        run.start(&session.race);
+        let options = Options::parse(["--quick-race"].into_iter().map(str::to_owned)).unwrap();
+        let mut app = App::new();
+        app.insert_resource(run)
+            .insert_resource(Frontend::new(&options))
+            .insert_resource(options)
+            .insert_resource(session)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Time>()
+            .add_systems(Update, update);
+        app
+    }
+
+    #[test]
+    fn finish_pays_once_and_next_race_resets_only_the_session() {
+        let mut app = finish_app();
+        {
+            let mut session = app.world_mut().resource_mut::<Session>();
+            session.race.phase = Phase::Finishing;
+            let timing = &mut session.race.entrants[0].timing;
+            timing.finish_time = Some(60.);
+            timing.best_lap = Some(55.);
+            timing.laps_completed = 1;
+        }
+        app.update();
+        let earned = app.world().resource::<Run>().earned;
+        assert!(earned > 0);
+        app.world_mut().resource_mut::<Session>().race.phase = Phase::Finished;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowRight);
+        app.update();
+        let run = app.world().resource::<Run>();
+        assert_eq!(run.progress.xp, earned);
+        assert!(run.show_points && run.summary());
+        assert!(app.world().resource::<Session>().paused);
+        app.world_mut().resource_mut::<Run>().next = true;
+        app.update();
+        let run = app.world().resource::<Run>();
+        assert_eq!(run.progress.xp, earned);
+        assert_eq!(run.progress.best.values().next(), Some(&55.));
+        assert!(!run.summary() && !run.show_points && run.breakdown.is_empty());
+        let session = app.world().resource::<Session>();
+        assert!(!session.paused);
+        assert_eq!(session.race.laps, 2);
+        assert!(session.race.entrants[0].timing.finish_time.is_none());
+        assert_eq!(app.world().resource::<Frontend>().draft.laps, 2);
+        assert_eq!(app.world().resource::<Options>().laps, 2);
+    }
+
+    #[test]
+    fn timeout_has_no_finish_bonus_and_escape_returns_to_setup() {
+        let mut app = finish_app();
+        app.world_mut().resource_mut::<Session>().race.phase = Phase::Finishing;
+        app.update();
+        assert!(!app.world().resource::<Run>().summary());
+        assert_eq!(
+            classification(&app.world().resource::<Session>().race, 0),
+            "Racing"
+        );
+        app.world_mut().resource_mut::<Session>().race.phase = Phase::Finished;
+        app.update();
+        let run = app.world().resource::<Run>();
+        assert!(run.summary());
+        assert_eq!(run.progress.xp, 0);
+        assert_eq!(
+            classification(&app.world().resource::<Session>().race, 0),
+            "DNF"
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert_eq!(app.world().resource::<Session>().screen, Screen::Main);
+        assert!(!app.world().resource::<Frontend>().race_started);
+    }
+
     #[test]
     fn chain_banks_and_contact_loses_only_pending() {
         let mut s = Score::default();
@@ -683,26 +1050,38 @@ mod proof {
         }
         if *frame == 80 {
             let player = session.player;
+            session.race.phase = Phase::Finishing;
+            let laps = session.race.laps;
+            let order = session.race.order().to_vec();
+            let count = order.len();
+            for (n, index) in order.into_iter().enumerate() {
+                let timing = &mut session.race.entrants[index].timing;
+                timing.best_lap = Some(107.135 + n as f64 * 0.34);
+                timing.laps_completed = laps;
+                if n + 1 != count || index == player {
+                    timing.finish_time = Some(328.451 + n as f64 * 1.378);
+                }
+            }
             session.race.entrants[player].timing.best_lap = Some(108.432);
             run.resume = 0.;
-            run.settled = true;
-            run.score.bank();
-            run.earned = 1800;
-            run.progress.xp = 2300;
-            run.breakdown = vec![
-                ("Finish P3".into(), 750),
-                ("Positions gained: 4".into(), 400),
-                ("Clean laps: 1".into(), 100),
-                ("Banked driving points".into(), 300),
-                ("Aid bonus".into(), 150),
-                ("Race distance".into(), 100),
-            ];
+            run.score.clean_laps = 1;
+        }
+        if *frame == 95 {
+            session.race.phase = Phase::Finished;
+            for e in &mut session.race.entrants {
+                e.timing.finish_time.get_or_insert(341.085);
+            }
+        }
+        if *frame == 110 {
+            run.show_points = true;
         }
         let name = match *frame {
             30 => "reward",
             50 => "rewind",
-            90 => "summary",
-            120 => {
+            90 => "provisional",
+            105 => "summary",
+            120 => "points",
+            145 => {
                 exit.write(AppExit::Success);
                 return;
             }

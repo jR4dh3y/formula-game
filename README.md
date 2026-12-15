@@ -37,9 +37,9 @@ download with `sha256sum --check --ignore-missing SHA256SUMS`.
 - Choose digital or analog instruments, full-circuit or nearby minimaps, and graphics presets.
 - Select V6 turbo hybrid, V8, or V12 procedural engine voices and adjust the sound mix.
 
-**Start here:** choose your car in Game play → Car setup, leave Beginner aids enabled, and
+Choose **Team & driver**, leave Beginner assists enabled, and
 select Start race. Hold **W** to accelerate, use **A/D** to steer and **S** to brake.
-**F** (gamepad **B**) requests overtake or boost.
+**F** (gamepad **B**) requests overtake or boost. **H** (D-pad down) toggles harvest.
 **Esc** opens the pause menu. **C** cycles cameras and **R** recovers the car.
 
 ## Earlier builds
@@ -79,10 +79,10 @@ The Bevy 0.20 client runs a deterministic 360 Hz simulation.
 Install Rust 1.97.1 or newer and your platform's Bevy build dependencies. On Linux this includes a Vulkan driver, development libraries for Wayland/X11, ALSA and udev, and a linker.
 
 ```sh
-cargo run -p f1-the-game -- --assets /path/to/assets --auto-gears
+cargo run --release -p f1-the-game -- --assets /path/to/assets --auto-gears
 ```
 
-The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP with the following paths, pinned by the repository variables `SPA_GEN26_ARCHIVE_URL` and `SPA_GEN26_ARCHIVE_SHA256`.
+The active asset tree is generated separately. Use [the Blender workflow](tools/track/README.md) to build Spa and GEN26. The release workflow takes a single assets ZIP from the repository variable `SPA_GEN26_ARCHIVE_URL`. Create it with `python tools/package/pack_release_assets.py assets spa-gen26.zip`. Commit the printed SHA-256 as `ASSET_ARCHIVE_SHA256` in `.github/workflows/release.yml` when updating the assets. The ZIP contains these paths.
 
 ```text
 assets/
@@ -93,39 +93,68 @@ assets/
 
 The game loads glTF directly through Bevy. Simulation coordinates are +Z forward, +Y up and +X left, in metres.
 
-Choose laps, AI field, grid slot, tyres and wings in Game play. In Car setup, select a team and driver. Use `--quick-race --team ferrari --driver leclerc` to skip the menu. GEN26 has no DRS. its wings switch into a low-drag straight mode by themselves on every long straight and close for braking or corners. A 4 MJ battery drives a 350 kW MGU-K that tapers off above 290 km/h and recharges under braking, off the throttle and by super clipping. F (gamepad B) is the overtake button: within a second of the car ahead at an overtake detection point it engages overtake mode (+0.5 MJ and full power to 337 km/h); anywhere else it toggles a boost that spends the battery until you brake. Overtake mode spends only its own allowance at full power. H (gamepad D-pad down) toggles harvest mode: no deployment and heavy super clipping at full throttle above 120 km/h, to refill the battery; it ends by itself when the battery is full. The HUD's DRS lamp becomes the battery gauge.
+Choose laps, opponents and starting position in **Race setup**. Select **Team & driver** to choose your entry and **Tyres & wings** to tune the car. Use Page Up and Page Down or the gamepad bumpers to change pages. Use `--quick-race --team ferrari --driver leclerc` to skip the menu.
 
-Sun shadows cover 120 m on Low, 240 m on Medium, 320 m on High and 480 m on Ultra. The custom range extends to 600 m. Medium and above use four overlapping cascades.
+### GEN26 energy
+
+In **Battery & ERS**, select **Engine only** to give the whole offline GEN26 grid a 740 kW engine at the next race start. Active aero stays automatic. Clear the setting to restore the 390 kW engine and 350 kW MGU-K. The command-line equivalent is `--engine-only`. Online races use the shared hybrid rules.
+
+| Mode | How it works |
+| --- | --- |
+| Normal | Charge and speed determine deployment. REGEN shows actual recovery under braking or on lift. CLIP means the generator is taking power from the engine at full throttle. FULL and LIMIT explain why braking cannot add charge. |
+| Boost | Press F or B to request more power from the battery. Braking or pressing again ends Boost. It can spend the reserve and override automatic clipping. |
+| Overtake | At Spa, cross detection at 6,745 m less than one second behind another car. At 6,885 m, READY means F or B can select the higher-speed map. Auto overtake selects it on acceleration. Eligibility lasts until the next activation check. Press F or B again for Boost while using that map. |
+| Harvest | H or D-pad down stops deployment and trades engine power for charge above 120 km/h at full throttle. Toggle again to exit. Charging stops at the battery or lap limit. |
+
+**Overtake anywhere** bypasses detection offline. The 4 MJ battery and lap limits still apply. Both AI styles operate the same battery and switches. Drivers vary how much charge they save and how readily they attack. New offline races vary driver traits and braking errors. Benchmarks and deterministic captures keep their seed.
+
+The [Belgian GP power unit sheet](https://www.fia.com/system/files/decision-document/2026_belgian_grand_prix_-_power_unit_information.pdf#page=2) sets 8.5 MJ of race recovery per lap, rising to 9 MJ with Overtake. Drivers must recover that extra energy. The game uses the [FIA speed curves](https://www.fia.com/system/files/documents/fia_2026_f1_regulations_-_section_c_technical_-_iss_21_-_2026-10-19.pdf#page=64) and [detection rules](https://www.fia.com/system/files/documents/fia_2026_f1_regulations_-_section_b_sporting_-_iss_09_-_2026-10-01.pdf#page=66). Normal deployment ends at 345 km/h and Overtake at 355 km/h. Both use the reduced curve between 2,400 and 4,900 m. The game approximates power-limited periods, [Boost demand](https://www.fia.com/news/refinements-2026-fia-formula-1-regulations-agreed-all-stakeholders) and charging strategy. It does not simulate the complete FIA ECU.
+
+Sun shadows cover 120 m on Low, 240 m on Medium, 320 m on High and 480 m on Ultra. Use `--shadow-distance 600` for maximum range on any preset. Medium and above use four overlapping cascades.
 
 High keeps temporal anti-aliasing, four sun-shadow cascades,
-contact shadows, bloom, speed-scaled motion blur, runtime asphalt grain/roughness,
-faint rubber on the racing line, and wheel smoke, grass/gravel dust, skid marks and
-compression sparks. Medium drops bloom and motion blur and uses smaller effect
-budgets. Low disables the new material and surface effects. Ultra adds SSAO, 4096
+contact shadows, medium ambient occlusion, speed-scaled motion blur, runtime asphalt grain/roughness,
+paired, broken rubber tracks that darken near braking zones, and wheel smoke, grass/gravel dust, skid marks and
+compression sparks. Bloom is opt-in. Medium reduces motion blur and uses smaller effect
+budgets. Low disables the new material and surface effects. Ultra uses high SSAO, 4096
 shadow maps and four shadow cascades. Full-resolution textures are a separate
 Texture detail choice: they add about 800 MB of video memory and exhaust a 4 GB
-card that a desktop is also using. Motion blur scales with speed and
-remains individually adjustable on every preset. At 1920x1080 on an RTX 3050 laptop
-the moving benchmark measures about 112 fps on High and 200 fps on Low.
+card that a desktop is also using. Motion blur stops at depth boundaries to keep
+tyres and suspension separate from passing kerbs and grass. It scales with speed and
+remains individually adjustable on every preset.
 
-Graphics → Asphalt detail, Daylight balance, Camera motion and Surface effects can
+Graphics → Asphalt detail, Light & reflections, Camera motion and Smoke & sparks can
 be toggled separately. Camera → Chase dynamics controls speed pullback, FOV expansion,
 load sway and corner lead, saved per car. Vibration stays separately adjustable.
 Sparks use high-speed kerb load or suspension/ground lag as a compression proxy;
 the sim does not expose physical plank clearance. Effects use race time and bounded
 budgets, including nearby AI. Source assets are not rewritten.
 
-The Graphics settings page offers Low, Medium, High (default) and Ultra presets, applied immediately and saved with your preferences; `--graphics low|medium|high|ultra` sets one from the command line. Leaving the window during a race opens the pause menu, and rendering is throttled while the window is unfocused.
+**Graphics** groups settings under Image, Shadows and Track. **Image effects** contains Lens and Colour. Choose a row, then switch values below the camera view or in the dropdown. The first change freezes the old frame on the left. Drag the divider to compare, or select 2× or 4× and drag the image away from the divider to pan. Undo restores the row's original settings. Selecting a different row starts a fresh comparison.
+
+**Compare on track** expands the same view in offline play. Choose another setting directly in the bottom bar. Keep saves the changes, and Cancel or Esc restores the settings from the moment you opened the expanded view. The preview uses the current scene. For example, pause in the cockpit to inspect the mirrors. Motion and particle effects depend on what is happening on track. Texture resolution changes may need a new race to finish applying. The command-line preset flag is `--graphics low|medium|high|ultra` (High by default).
+
+Leaving the window during a race opens the pause menu, and rendering is throttled while the window is unfocused.
 
 Both HUD layouts and wheel dashboards average telemetry on physics ticks. Speed and RPM use a 100 ms window, gaps and tyre/aero readouts use 250 ms, and the best-lap delta uses 200 ms. Numbers refresh at 20 Hz; gears, pedals and warning lights stay immediate. Running clocks show tenths, while completed lap and sector times retain milliseconds. The timing strip keeps all three sector splits, marking old splits LAST until replaced. Position-change notices require 300 ms of continuous change with at least one metre clearance.
 
-Game play → Driving assistance has Beginner, Balanced and Unassisted presets. Beginner is the default, including automatic gears. Steering assistance works in two stages. Up to 50% it steadies the wheel and limits steering lock with speed, and you do all the steering; Balanced sits at 50%. Above 50% it also guides the car along the racing line when you release steering; strong manual steering overrides it. Corner braking anticipates bends and reduces a held accelerator only while adding brake pressure. It preserves your throttle input when it is not braking, including when pulling alongside another car. ABS, traction and stability are separate controls. When steering and stability are both at least 50%, a grip-based turn-in limit also prevents yaw overshoot; this limit switches on fully rather than blending with the slider. Beginner and Balanced engage it; Unassisted does not. Opposite lock remains available to catch slides. Above 50% stability, near-limit steering on racing surfaces builds low-speed yaw more gradually while retaining full steady cornering grip. At those settings, aided steering returns and countersteers faster than it turns in, reducing the delay when releasing the wheel or catching a slide. A centred gamepad stick releases its command immediately; keyboard steering retains its return ramp. You still control acceleration. The coloured racing line previews corner speed, and STEER / BRAKE indicators light up during interventions. Pause-menu changes apply immediately. Unassisted disables all aids and automatic shifting.
+**Driver assists** has Beginner, Balanced and Unassisted presets. Beginner is the default, including automatic gears. Steering assistance works in two stages. Up to 50% it steadies the wheel and limits steering lock with speed, and you do all the steering; Balanced sits at 50%. Above 50% it also guides the car along the racing line when you release steering; strong manual steering overrides it. Corner braking anticipates bends and reduces a held accelerator only while adding brake pressure. It preserves your throttle input when it is not braking, including when pulling alongside another car. ABS, traction and stability are separate controls. When steering and stability are both at least 50%, a grip-based turn-in limit also prevents yaw overshoot; this limit switches on fully rather than blending with the slider. Beginner and Balanced engage it; Unassisted does not. Opposite lock remains available to catch slides. Above 50% stability, near-limit steering on racing surfaces builds low-speed yaw more gradually while retaining full steady cornering grip. At those settings, aided steering returns and countersteers faster than it turns in, reducing the delay when releasing the wheel or catching a slide. A centred gamepad stick releases its command immediately; keyboard steering retains its return ramp. You still control acceleration. The coloured racing line previews corner speed, and STEER / BRAKE indicators light up during interventions. Pause-menu changes apply immediately. Unassisted disables all aids and automatic shifting.
 
-Aids and per-car camera positions persist in `$XDG_CONFIG_HOME/f1-racecraft/preferences.json` (or `~/.config/f1-racecraft/preferences.json`). `F1_SETTINGS` overrides the file. Explicit CLI aid settings override saved aids; `--quick-race` and capture runs use their CLI configuration without reading or writing preferences. Start new race replaces the current session; Resume race keeps it.
+Aids and per-car camera positions persist in `$XDG_CONFIG_HOME/f1-racecraft/preferences.json` (or `~/.config/f1-racecraft/preferences.json`). `F1_SETTINGS` overrides the file. Explicit CLI aid settings override saved aids; `--quick-race` and capture runs use their CLI configuration without reading or writing preferences. Restart race replaces the current session; Resume race keeps it.
 
 ## Performance
 
-On Linux with the NVIDIA driver under Wayland, the game presents through XWayland: NVIDIA's native Wayland presentation waits for each frame to finish before returning, which serialized CPU and GPU work (set `F1_WAYLAND=1` to keep native Wayland). Sky lighting is generated once per circuit rather than every frame. The historical 115-to-236 fps comparison predates the current GEN22 graphics settings; it is not a current performance guarantee. Vertical sync is on by default; turn it off in Graphics or with `--no-vsync`.
+For uncapped play at 1080p with High effects and the maximum shadow range, run
+
+```sh
+cargo run --release -p f1-the-game -- --quick-race --size 1920x1080 --graphics high --shadow-distance 600 --no-vsync
+```
+
+To measure the same settings, replace `--quick-race` with `--benchmark target/high-600`
+and choose a fresh output directory for each run. The report includes the effective
+video settings. Smoke and sparks depend on driving conditions.
+
+On Linux with the NVIDIA driver under Wayland, the game presents through XWayland: NVIDIA's native Wayland presentation waits for each frame to finish before returning, which serialized CPU and GPU work (set `F1_WAYLAND=1` to keep native Wayland). Sky lighting is cached between weather and reflection region changes. The historical 115-to-236 fps comparison predates the current GEN22 graphics settings; it is not a current performance guarantee. Vertical sync is on by default; turn it off in Graphics or with `--no-vsync`.
 
 - `--benchmark DIR` runs the comparison workload: the selected field, including an automated player,
   already moving and separated on the racing line, for 20 seconds. It checks the
@@ -183,7 +212,7 @@ Build that test with `cargo test --release -p f1-the-game --no-run` and use the
 printed `f1_the_game-*` executable. The replay uses real `Race::step` inputs and
 writes wheel telemetry, effect kinds and camera bounds beside the PNGs.
 
-`tools/verify_settings.sh ASSETS NEW_OUTPUT_DIRECTORY` checks all ten menu
+`tools/verify_settings.sh ASSETS NEW_OUTPUT_DIRECTORY` checks all twelve solo menu
 tabs, pause and camera-editor layouts at 1920×1080, 958×1078 and 640×600. It
 clicks the Benchmark button on the wide layout, waits for the real child
 process and report, and checks that the original race stays paused and intact.
@@ -205,6 +234,8 @@ automatically extracts and runs when mounting is unavailable. See
 | Throttle / brake | W / S | RT / LT |
 | Steer | A / D | Left stick |
 | Shift up / down | E or Shift / Q or Ctrl | RB or A / LB or X |
+| Boost or overtake | F | B |
+| Toggle harvest | H | D-pad down |
 | Cycle camera | C | Y |
 | Look around | Arrows: left / right pan all the way round, up / down tilt | Right stick points the view; pull back to look behind |
 | Look back | B (hold) | Right stick back |
@@ -222,7 +253,7 @@ The steering wheel turns with the interpolated steering angle. The player car us
 
 The HUD includes the timing tower, lap times, countdown lights, race messages, shift lights, speed, pedals, tyre temperatures/wear, lock-up/sliding indicators, aero effects, minimap and results.
 
-Open **Interface** from the settings sidebar or the pause menu to choose between **Digital cockpit**, with illuminated segments and a neutral gear aperture, and **Analog telemetry**, with separate metal-rimmed RPM, speed, pedal and G-force instruments. Tyre temperatures and live tow/wake effects use needle gauges in both layouts. The unboxed minimap supports Full circuit and Nearby track modes. Driving-aid buttons, camera shortcut strips and map headings are omitted while racing; their settings and keyboard shortcuts remain available. The G-force plot uses one G per ring. Lap timing follows the selected instrument finish. Digital tyre wear sits beside each axle label; analog tyre temperatures appear only on the two-needle scale, with Front/Rear keys and wear below. Both layouts use live simulation data and leave the physical cockpit wheel visible.
+Open **Race HUD** from the settings sidebar or the pause menu to choose between **Digital cockpit**, with illuminated segments and a neutral gear aperture, and **Analog telemetry**, with separate metal-rimmed RPM, speed, pedal and G-force instruments. Tyre temperatures and live tow/wake effects use needle gauges in both layouts. The unboxed minimap supports Full circuit and Nearby track modes. Driving-aid buttons, camera shortcut strips and map headings are omitted while racing; their settings and keyboard shortcuts remain available. The G-force plot uses one G per ring. Lap timing follows the selected instrument finish. Digital tyre wear sits beside each axle label; analog tyre temperatures appear only on the two-needle scale, with Front/Rear keys and wear below. Both layouts use live simulation data and leave the physical cockpit wheel visible.
 
 The minimap setting is independent: **Full circuit** shows the whole field; **Nearby track** magnifies the road around the car with the road ahead pointing up, while compressing distant sections to keep the complete circuit visible. Neither mode uses a rectangular background or crops the track. Both choices apply immediately, survive new races, and are saved with your other preferences. Automated capture runs use the defaults and never write your preferences.
 
@@ -242,9 +273,9 @@ cargo test -p f1-the-game export_engine_demos -- --ignored --nocapture
 
 This writes `f1-engine-v6-hybrid.wav`, `f1-engine-v8.wav` and `f1-engine-v12.wav` to the system temporary directory (usually `/tmp`).
 
-Track and car PNG textures receive linear-light mipmaps and 16× anisotropic filtering at load time. Temporal antialiasing stabilizes fine detail; camera changes reset its history to avoid carrying the old view into the new one.
+Track and car PNG textures receive linear-light mipmaps and 16× anisotropic filtering at load time. The loader uses the glTF normal map strength and adjusts distant mipmaps to keep thin cutouts such as fences and leaves visible. Trees, seated crowds and opponent cars fade between detail levels. Temporal antialiasing stabilizes fine detail. Camera changes reset its history to avoid carrying the old view into the new one.
 
-Imported car paint is calibrated as coated composite rather than polished metal; tyres stay matte. Car contact shadows, short-range ambient occlusion, higher-resolution shadow maps and additional daylight fill help the cars sit on the track. Chase and onboard views use tighter framing.
+GEN26 cars retain the metallic, roughness and clearcoat settings from their [Blender references](docs/verification/gen26-blender/README.md) in races and the setup preview. Tyres stay matte. Car contact shadows, short-range ambient occlusion, higher-resolution shadow maps and additional daylight fill help the cars sit on the track. Chase and onboard views use tighter framing.
 
 ## Verify
 
@@ -332,7 +363,10 @@ without locking any cars or circuits. Driver records live beside preferences in
 never read or write records.
 
 Press Z or click the right stick to return to a recent snapshot, losing the chain,
-then wait for the two-second resume pause. Graphics settings can disable rewind.
-Hold T or the left stick for 1.5 seconds to restart. Pause and finish panels offer
-Restart and Next: one more lap, reusing the loaded scene. These controls and rewards
-are offline only. Rewind is disabled for capture and benchmark runs.
+then wait for the two-second resume pause. You can disable rewind under **Driver assists**.
+Hold T or the left stick for 1.5 seconds to restart. In the pause menu,
+**Restart race** keeps the current grid and **Race with changes** uses the new setup.
+The results screen shows provisional standings until the field finishes or the
+grace period expires. Use left/right or LB/RB to review points, Enter or A to
+race again, or Esc or B to return to race setup. You can also race one more lap
+on the same grid, up to 30 laps. These controls and rewards are offline only. Rewind is disabled for capture and benchmark runs.

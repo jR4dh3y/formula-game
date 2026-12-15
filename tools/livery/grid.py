@@ -561,9 +561,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     body = Body(args.ref)
-    for team in json.loads((args.assets / "cars/gen26/teams.json").read_text())[
-        "teams"
-    ]:
+    roster = Path(__file__).resolve().parents[1] / "car/teams.json" if args.marks else args.assets / "cars/gen26/teams.json"
+    for team in json.loads(roster.read_text())["teams"]:
         if args.team and team["id"] not in args.team:
             continue
         if team["id"] in ("ferrari", "cadillac"):
