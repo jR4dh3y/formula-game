@@ -1,0 +1,280 @@
+{
+  "season": 2026,
+  "teams": [
+    {
+      "id": "mclaren",
+      "name": "McLaren F1 Team",
+      "short": "McLaren",
+      "colors": {
+        "primary": "#FF8000",
+        "secondary": "#1B3A8C",
+        "accent": "#F2F2F2",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "norris",
+          "name": "Lando Norris",
+          "abbr": "NOR",
+          "number": 1
+        },
+        {
+          "id": "piastri",
+          "name": "Oscar Piastri",
+          "abbr": "PIA",
+          "number": 81
+        }
+      ]
+    },
+    {
+      "id": "mercedes",
+      "name": "Mercedes-AMG F1 Team",
+      "short": "Mercedes",
+      "colors": {
+        "primary": "#BFC6CC",
+        "secondary": "#141414",
+        "accent": "#00D2BE",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "russell",
+          "name": "George Russell",
+          "abbr": "RUS",
+          "number": 63
+        },
+        {
+          "id": "antonelli",
+          "name": "Kimi Antonelli",
+          "abbr": "ANT",
+          "number": 12
+        }
+      ]
+    },
+    {
+      "id": "redbull",
+      "name": "Red Bull Racing",
+      "short": "Red Bull",
+      "colors": {
+        "primary": "#1E2A5A",
+        "secondary": "#C8102E",
+        "accent": "#FFCC00",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "verstappen",
+          "name": "Max Verstappen",
+          "abbr": "VER",
+          "number": 3
+        },
+        {
+          "id": "hadjar",
+          "name": "Isack Hadjar",
+          "abbr": "HAD",
+          "number": 6
+        }
+      ]
+    },
+    {
+      "id": "ferrari",
+      "name": "Scuderia Ferrari",
+      "short": "Ferrari",
+      "colors": {
+        "primary": "#D40000",
+        "secondary": "#141414",
+        "accent": "#F2F2F2",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "leclerc",
+          "name": "Charles Leclerc",
+          "abbr": "LEC",
+          "number": 16
+        },
+        {
+          "id": "hamilton",
+          "name": "Lewis Hamilton",
+          "abbr": "HAM",
+          "number": 44
+        }
+      ]
+    },
+    {
+      "id": "williams",
+      "name": "Williams Racing",
+      "short": "Williams",
+      "colors": {
+        "primary": "#0B2F6B",
+        "secondary": "#1868DB",
+        "accent": "#00A3E0",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "albon",
+          "name": "Alexander Albon",
+          "abbr": "ALB",
+          "number": 23
+        },
+        {
+          "id": "sainz",
+          "name": "Carlos Sainz",
+          "abbr": "SAI",
+          "number": 55
+        }
+      ]
+    },
+    {
+      "id": "racingbulls",
+      "name": "Racing Bulls",
+      "short": "Racing Bulls",
+      "colors": {
+        "primary": "#F2F2F2",
+        "secondary": "#1634CC",
+        "accent": "#E4002B",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "lawson",
+          "name": "Liam Lawson",
+          "abbr": "LAW",
+          "number": 30
+        },
+        {
+          "id": "lindblad",
+          "name": "Arvid Lindblad",
+          "abbr": "LIN",
+          "number": 41
+        }
+      ]
+    },
+    {
+      "id": "astonmartin",
+      "name": "Aston Martin F1 Team",
+      "short": "Aston Martin",
+      "colors": {
+        "primary": "#00655A",
+        "secondary": "#0E3B35",
+        "accent": "#CEDC00",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "alonso",
+          "name": "Fernando Alonso",
+          "abbr": "ALO",
+          "number": 14
+        },
+        {
+          "id": "stroll",
+          "name": "Lance Stroll",
+          "abbr": "STR",
+          "number": 18
+        }
+      ]
+    },
+    {
+      "id": "haas",
+      "name": "Haas F1 Team",
+      "short": "Haas",
+      "colors": {
+        "primary": "#F2F2F2",
+        "secondary": "#141414",
+        "accent": "#E8002D",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "ocon",
+          "name": "Esteban Ocon",
+          "abbr": "OCO",
+          "number": 31
+        },
+        {
+          "id": "bearman",
+          "name": "Oliver Bearman",
+          "abbr": "BEA",
+          "number": 87
+        }
+      ]
+    },
+    {
+      "id": "audi",
+      "name": "Audi F1 Team",
+      "short": "Audi",
+      "colors": {
+        "primary": "#B9BEC4",
+        "secondary": "#141414",
+        "accent": "#F50537",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "hulkenberg",
+          "name": "Nico Hulkenberg",
+          "abbr": "HUL",
+          "number": 27
+        },
+        {
+          "id": "bortoleto",
+          "name": "Gabriel Bortoleto",
+          "abbr": "BOR",
+          "number": 5
+        }
+      ]
+    },
+    {
+      "id": "alpine",
+      "name": "Alpine F1 Team",
+      "short": "Alpine",
+      "colors": {
+        "primary": "#0A5BC4",
+        "secondary": "#FF87BC",
+        "accent": "#F2F2F2",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "gasly",
+          "name": "Pierre Gasly",
+          "abbr": "GAS",
+          "number": 10
+        },
+        {
+          "id": "colapinto",
+          "name": "Franco Colapinto",
+          "abbr": "COL",
+          "number": 43
+        }
+      ]
+    },
+    {
+      "id": "cadillac",
+      "name": "Cadillac F1 Team",
+      "short": "Cadillac",
+      "colors": {
+        "primary": "#141414",
+        "secondary": "#F2F2F2",
+        "accent": "#B8A36E",
+        "carbon": "#1C1C1C"
+      },
+      "drivers": [
+        {
+          "id": "perez",
+          "name": "Sergio Perez",
+          "abbr": "PER",
+          "number": 11
+        },
+        {
+          "id": "bottas",
+          "name": "Valtteri Bottas",
+          "abbr": "BOT",
+          "number": 77
+        }
+      ]
+    }
+  ]
+}

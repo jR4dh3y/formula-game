@@ -895,6 +895,62 @@ def driver(directory, file, steering, team):
         set_coords(obj, fit)
 
 
+def suspension():
+    """Find complete carbon links, including islands split at UV seams."""
+    body = bpy.data.objects["body"]
+    points = coords(body) + np.array(body.location)
+    materials = material_ids(body, lambda name: "carbon" in name or "decal" in name)
+    # Group triangles by coincident vertices without welding the actual mesh.
+    faces = [f for f in body.data.polygons if f.material_index in materials]
+    vertices = np.array([f.vertices[:] for f in faces])
+    _, ids = np.unique(points.round(5), axis=0, return_inverse=True)
+    corners = ids.ravel()[vertices]
+    parent = np.arange(len(points))
+    while True:
+        roots = parent[corners]
+        if (roots == roots[:, :1]).all():
+            break
+        np.minimum.at(parent, roots, roots.min(axis=1)[:, None])
+        parent = parent[parent]
+    groups = {}
+    for face, root in zip(faces, roots[:, 0]):
+        groups.setdefault(root, []).append(face.index)
+    selected = []
+    for group in groups.values():
+        xyz = points[[i for j in group for i in body.data.polygons[j].vertices]]
+        x, y, z = np.abs(xyz).T
+        # A low rear leg on Haas and Williams runs forward of the diffuser.
+        low_rear = xyz[:, 1].min() > 1.1 and y.max() < 1.6 and x.max() > 0.48
+        if (
+            z.min() > (0.125 if low_rear else 0.18)
+            and z.max() < 0.72
+            and y.min() > 0.85
+            and y.max() < 2.1
+            and x.max() < 0.65
+            and x.max() > 0.39
+            and x.min() < 0.38
+            and np.ptp(x) > 0.08
+        ):
+            selected.extend(group)
+    links = separate(body, selected, "suspension")
+    links.shape_key_add(name="Basis")
+    neutral = coords(links)
+    x, y, _ = (neutral + np.array(links.location)).T
+    for key in CORNERS:
+        front = key[0] == "f"
+        side = x if key[1] == "l" else -x
+        # A 100 mm shape gives the game signed travel in decimetres.
+        span = (0.20, 0.55) if front else (0.18, 0.48)
+        weight = np.interp(side, span, [0.0, 1.0]) * ((y < 0) == front)
+        if weight.max() < 1:
+            raise ValueError(f"Missing suspension pickup at {key}")
+        target = links.shape_key_add(name="travel_" + key, from_mix=False)
+        target.slider_min = -1
+        displaced = neutral.copy()
+        displaced[:, 2] += 0.1 * weight
+        target.data.foreach_set("co", displaced.ravel())
+
+
 def controls():
     # Editable Blender preview. Only neutral transforms are exported to GLB.
     ctrl = bpy.data.objects.new("Rig controls", None)
@@ -921,7 +977,9 @@ def controls():
         var.targets[0].data_path = f'["{key}"]'
         d.expression = expr
 
+    travel = bpy.data.objects["suspension"].data.shape_keys.key_blocks
     for key in CORNERS:
+        bind(travel["travel_" + key], "value", -1, "travel", "travel*10")
         wheel = bpy.data.objects["wheel_" + key]
         bind(wheel, "rotation_euler", 0, "spin", "spin")
         for part in [wheel, bpy.data.objects["upright_" + key]]:
@@ -999,6 +1057,9 @@ def verify_export(path, meta):
             raise ValueError(f"{path}: check rim and tyre on {wheel}: {rotor}")
         if not materials(upright) or any(map(rotating, materials(upright))):
             raise ValueError(f"{path}: check brake assembly on {upright}")
+    links = doc["meshes"][nodes["suspension"]["mesh"]]
+    if links["extras"]["targetNames"] != ["travel_" + key for key in CORNERS]:
+        raise ValueError(f"{path}: unexpected suspension targets")
     driver_mesh = doc["meshes"][nodes["driver"]["mesh"]]
     targets = driver_mesh["extras"]["targetNames"]
     if targets[-2:] != ["grip_left", "grip_right"] or len(targets) != (
@@ -1038,6 +1099,7 @@ def build(source, out, library):
                 )
                 bpy.data.objects.remove(donor)
         locate_wheels(source.name, data)
+        suspension()
         driver(library, file, steering, source.name)
         for obj in bpy.context.scene.objects:
             select(obj)

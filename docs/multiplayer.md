@@ -9,7 +9,7 @@ The frozen custom engine and the unfinished livery branch are excluded.
 Install the **same multiplayer build and converted assets** on every machine.
 Before admission the protocol checks a build hash (every `sim` and `net` source file plus
 the locked versions of the crates they compute with) and the selected circuit/car
-simulation assets (`track.json`, `collision.bin`, `car.json`, and `teams.json` for GEN22).
+simulation assets (`track.json`, `collision.bin`, `car.json`, and `teams.json` for GEN26).
 Visual meshes and textures are not checked; like camera, audio and HUD choices they stay local. Windows, macOS and Linux use the
 same protocol; authoritative snapshots correct floating-point differences between platforms.
 
@@ -22,18 +22,16 @@ cargo build --release --locked --workspace
 Host, including the hosting player in the 16-player limit:
 
 ```sh
-./target/release/f1-the-game --assets ./assets --car rb6 --host 7777 --name Alice --ai-cars 6
+./target/release/f1-the-game --assets ./assets --car gen26 --host 7777 --name Alice --ai-cars 6
 ```
 
 Join from another computer, replacing the address with the host's LAN or VPN IP:
 
 ```sh
-./target/release/f1-the-game --assets ./assets --car rb6 --join 192.168.1.20:7777 --name Bob
+./target/release/f1-the-game --assets ./assets --car gen26 --join 192.168.1.20:7777 --name Bob
 ```
 
-On Windows use `target\release\f1-the-game.exe` with the same options. `--car gen22`
-is also supported when the updated stock GEN22 assets, rig, teams and textures from
-PR #2 are installed. The older RB22 asset directory cannot substitute for GEN22.
+On Windows use `target\release\f1-the-game.exe` with the same options.
 
 For the graphical flow, launch normally and choose **Multiplayer**, enter a unique
 driver name, then **Host room** or **Join room**. Before creating the room, select
@@ -43,7 +41,7 @@ automatic gears, driving aid strength and DRS rules.
 Aids can be locked for everyone or use each player's aids selected before joining.
 DRS Anywhere remains an owner-controlled rule in both modes.
 
-GEN22 players can select a stock team/driver or let the room assign a free driver.
+GEN26 players can select a stock team/driver or let the room assign a free driver.
 The server rejects duplicate driver identities and sends one roster to every client.
 
 Every player clicks **Ready**. The owner clicks **Start race**. In the lobby the owner can
@@ -60,7 +58,7 @@ camera keys, M and presentation settings stay local.
 
 A disconnected guest's car becomes AI-controlled. Rejoining that running race is
 not supported. If the hosting player leaves, everyone receives a terminated-session
-message. A join that is refused (name or GEN22 driver already taken, room full,
+message. A join that is refused (name or GEN26 driver already taken, room full,
 different build or assets) is told why straight away rather than timing out.
 At results, the owner can return everyone to the lobby and start another race.
 Leaving a hosted room stops and joins its server worker.
@@ -107,7 +105,7 @@ The same UDP process can run on a reachable VPS. A Render WebSocket deployment c
 Run this on each destination OS:
 
 ```sh
-python3 tools/package/build_multiplayer.py --assets ./assets --car rb6
+python3 tools/package/build_multiplayer.py --assets ./assets --car gen26
 ```
 
 The ZIP contains the game, dedicated server, selected assets, a launcher and these

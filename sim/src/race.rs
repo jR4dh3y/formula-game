@@ -131,6 +131,7 @@ pub struct Race {
     /// Where 2026 active aero may run in straight mode; empty without it.
     pub straight_zones: Vec<drs::Zone>,
     ai_power: f64,
+    ai_style: crate::ai::AiStyle,
     order: Vec<usize>,
     finish_order: Vec<usize>,
     rng: Rng,
@@ -185,11 +186,11 @@ impl Race {
             })
             .collect();
         let order = (0..entrants.len()).collect();
-        // 2026 cars earn overtake mode in the zones DRS would use.
-        let drs_zones = if entrants
-            .iter()
-            .any(|e| e.car.spec.aero.has_drs() || e.car.spec.hybrid.is_some())
-        {
+        // Retain inferred zones for older cars and circuits without FIA data.
+        let drs_zones = if entrants.iter().any(|e| {
+            e.car.spec.aero.has_drs()
+                || e.car.spec.hybrid.is_some() && crate::hybrid::spa_metres(&track, 0.).is_none()
+        }) {
             drs::zones(&track)
         } else {
             Vec::new()
@@ -202,6 +203,7 @@ impl Race {
         Self {
             straight_zones,
             ai_power: 1.,
+            ai_style: Default::default(),
             drs_zones,
             track,
             entrants,
@@ -227,6 +229,17 @@ impl Race {
         } else {
             1.
         };
+    }
+
+    /// How every computer driver in the field races.
+    pub fn set_ai_style(&mut self, style: crate::ai::AiStyle) {
+        self.ai_style = style;
+        let track = self.track.clone();
+        for entrant in &mut self.entrants {
+            if let Driver::Ai(driver) = &mut entrant.driver {
+                driver.set_style(style, &entrant.car, &track);
+            }
+        }
     }
 
     /// Entrant indices from first to last.
@@ -295,20 +308,59 @@ impl Race {
         self.update_timing();
     }
 
-    /// Earns DRS at each detection point (within [`drs::GAP`] of the car ahead,
-    /// from lap [`drs::ENABLED_AFTER_LAPS`] + 1) and opens it inside the zone.
+    /// Official Spa Overtake timing is independent of classic DRS and active aero.
     fn update_drs(&mut self, dt: f64) {
         let racing = matches!(self.phase, Phase::Racing | Phase::Finishing);
-        let gaps: Vec<Option<f64>> = (0..self.entrants.len())
-            .map(|index| self.physical_gap_ahead(index))
-            .collect();
+        let spa = crate::hybrid::spa_metres(&self.track, 0.).is_some();
+        if spa && racing && self.entrants.iter().any(|e| e.car.spec.hybrid.is_some()) {
+            for e in &mut self.entrants {
+                if e.car.spec.hybrid.is_none()
+                    || e.timing.distance <= 0.
+                    || e.timing.finish_time.is_some()
+                {
+                    continue;
+                }
+                let metres =
+                    crate::hybrid::spa_metres(&self.track, e.car.track_position.s).unwrap();
+                e.drs.spa_crossing(metres, self.time, dt);
+            }
+            // Include rivals crossing on the same tick, regardless of grid order.
+            for i in 0..self.entrants.len() {
+                let Some(now) = self.entrants[i].drs.detection_time else {
+                    continue;
+                };
+                if now < self.time - dt {
+                    continue;
+                }
+                let gap = self
+                    .entrants
+                    .iter()
+                    .filter_map(|e| e.drs.detection_time)
+                    .filter(|&t| t < now)
+                    .map(|t| now - t)
+                    .fold(f64::INFINITY, f64::min);
+                let tracker = &mut self.entrants[i].drs;
+                tracker.pending = gap < drs::GAP || (gap == drs::GAP && tracker.active);
+            }
+        }
+        let gaps: Vec<Option<f64>> = if self.drs_zones.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.entrants.len())
+                .map(|index| self.physical_gap_ahead(index))
+                .collect()
+        };
         for (index, entrant) in self.entrants.iter_mut().enumerate() {
             let timing = &entrant.timing;
             let qualifies = || {
                 racing
                     && timing.finish_time.is_none()
                     && timing.laps_completed >= drs::ENABLED_AFTER_LAPS
-                    && gaps[index].is_some_and(|gap| gap <= drs::GAP)
+                    && gaps
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|gap| gap <= drs::GAP)
             };
             // Judge the zone where the car will be after this tick, so the
             // flap starts closing on the tick that crosses the zone's end
@@ -316,9 +368,13 @@ impl Race {
             let s = self
                 .track
                 .wrap(entrant.car.track_position.s + entrant.car.forward_speed().max(0.0) * dt);
-            let open = entrant
-                .drs
-                .update(&self.track, &self.drs_zones, s, qualifies);
+            let open = if spa && entrant.car.spec.hybrid.is_some() {
+                entrant.drs.active
+            } else {
+                entrant
+                    .drs
+                    .update(&self.track, &self.drs_zones, s, qualifies)
+            };
             let anywhere = entrant.car.assists.drs_anywhere;
             let spec = &entrant.car.spec;
             entrant.car.drs.available = (open || anywhere)
@@ -627,6 +683,9 @@ impl Race {
                 }
                 timing.sector_times = [None; SECTORS];
                 entrant.car.battery.new_lap();
+                if entrant.car.assists.drs_anywhere {
+                    entrant.car.battery.reset_overtake_window();
+                }
                 self.events.push(RaceEvent::LapCompleted {
                     entrant: index,
                     lap: laps,
@@ -871,6 +930,41 @@ mod tests {
     }
 
     #[test]
+    fn spa_overtake_uses_crossing_times_and_survives_the_finish_line() {
+        let mut track = oval_track();
+        track.name = "Spa-Francorchamps".into();
+        let mut configs = field(2, 0);
+        for e in &mut configs {
+            e.spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
+        }
+        let mut race = Race::new(Arc::new(track), configs, 3, 11);
+        race.phase = Phase::Racing;
+        let mut step = |time: f64, positions: [f64; 2]| {
+            race.time = time;
+            for (e, m) in race.entrants.iter_mut().zip(positions) {
+                e.timing.distance = m;
+                e.car.track_position.s = m * race.track.length / 7004.;
+            }
+            race.update_drs(0.01);
+            [
+                race.entrants[0].car.drs.available,
+                race.entrants[1].car.drs.available,
+            ]
+        };
+        step(1., [6740., 6744.]);
+        step(1.01, [6741., 6746.]);
+        assert_eq!(step(1.8, [6746., 6750.]), [false, false]);
+        step(3., [6884., 6886.]);
+        assert_eq!(step(3.01, [6886., 6890.]), [true, false]);
+        assert_eq!(step(6., [1., 8.]), [true, false]);
+        step(90., [6744., 6744.]);
+        step(91., [6744., 6746.]);
+        step(92.2, [6746., 6750.]);
+        step(95., [6884., 6890.]);
+        assert_eq!(step(95.01, [6886., 6892.]), [false, false]);
+    }
+
+    #[test]
     fn hybrid_recovery_preserves_energy_and_lap_budget() {
         let mut configs = field(1, 0);
         configs[0].spec = Arc::new(CarSpec::gen26(test_wheels(), 5.4, 1.9));
@@ -878,13 +972,13 @@ mod tests {
         let battery = &mut race.entrants[0].car.battery;
         battery.energy = 1e6;
         battery.lap_harvest = 2e6;
-        battery.bonus = 4e5;
+        battery.overtake_active = true;
         battery.mode = crate::hybrid::DeployMode::Overtake;
         race.recover(0);
         let battery = &race.entrants[0].car.battery;
         assert_eq!(battery.energy, 1e6);
         assert_eq!(battery.lap_harvest, 2e6);
-        assert_eq!(battery.bonus, 0.0);
+        assert!(!battery.overtake_active);
         assert_eq!(battery.mode, crate::hybrid::DeployMode::Normal);
     }
 
@@ -1031,7 +1125,11 @@ mod tests {
     #[test]
     fn ai_takeover_preserves_automatic_gears_and_uses_ai_stability_profile() {
         let mut race = Race::new(Arc::new(oval_track()), field(1, 0), 1, 5);
+        race.set_ai_style(crate::ai::AiStyle::F1ce);
         race.ai_takeover(0);
+        assert!(
+            matches!(&race.entrants[0].driver, Driver::Ai(driver) if driver.style() == crate::ai::AiStyle::F1ce)
+        );
         assert!(race.entrants[0].car.assists.automatic_gears);
         assert!(race.entrants[0].car.assists.auto_drs);
         assert!(race.entrants[0].car.assists.stability < 0.5);
@@ -1171,7 +1269,7 @@ mod racecraft {
     }
 
     /// Puts a car at lap distance `s` and `lateral`, rolling at `speed` m/s.
-    fn place(track: &Track, car: &mut Car, s: f64, lateral: f64, speed: f64) {
+    pub(super) fn place(track: &Track, car: &mut Car, s: f64, lateral: f64, speed: f64) {
         let frame = track.frame_at(s);
         car.position = frame.point_at(lateral);
         car.yaw = frame.tangent.x.atan2(frame.tangent.y);
@@ -1182,7 +1280,7 @@ mod racecraft {
     }
 
     /// Mid-race: racing, no grid launch, timing consistent with the poses.
-    fn start_racing(race: &mut Race) {
+    pub(super) fn start_racing(race: &mut Race) {
         race.phase = Phase::Racing;
         for entrant in &mut race.entrants {
             entrant.timing.distance = entrant.car.track_position.s;
@@ -1285,14 +1383,98 @@ mod racecraft {
             (40.0, 2.4, 4.0, 50.0),
             (60.0, -3.2, 2.0, 62.0),
         ];
+        alongside_cases(&spec, cases, crate::ai::AiStyle::Racecraft);
+    }
+
+    #[test]
+    fn f1ce_cars_alongside_into_a_corner_get_through_without_touching() {
+        let spec = Arc::new(CarSpec::gen22(test_wheels(), 5.4, 1.9));
+        let cases = [
+            (25.0, -2.4, 0.0, 50.0),
+            (25.0, -3.2, 2.0, 50.0),
+            (40.0, 2.4, 4.0, 50.0),
+            (60.0, -3.2, 2.0, 62.0),
+        ];
+        alongside_cases(&spec, cases, crate::ai::AiStyle::F1ce);
+    }
+
+    #[test]
+    fn f1ce_faster_car_passes_on_the_straight_without_contact() {
+        let track = Arc::new(crate::track::stadium(1200.0, 60.0, Vec::new()));
+        let spec = Arc::new(CarSpec::gen22(test_wheels(), 5.4, 1.9));
+        let mut slow = ai("Slow", 0.95, &spec);
+        slow.ai = None;
+        let mut race = Race::new(track.clone(), vec![slow, ai("Fast", 0.95, &spec)], 5, 9);
+        race.set_ai_style(crate::ai::AiStyle::F1ce);
+        let line = track.racing_line.lateral_at(100.0);
+        place(&track, &mut race.entrants[0].car, 100.0, line, 45.0);
+        place(&track, &mut race.entrants[1].car, 70.0, line, 50.0);
+        start_racing(&mut race);
+        let (mut contacts, mut passed) = (0, false);
+        for _ in 0..(20.0 * PHYSICS_RATE) as usize {
+            let input = cruise(&race.entrants[0].car, &track, 45.0);
+            race.step(&[input]);
+            contacts += car_contacts(&mut race);
+            let (slow, fast) = (&race.entrants[0].car, &race.entrants[1].car);
+            if track.delta(fast.track_position.s, slow.track_position.s) < -(fast.spec.length + 3.0)
+            {
+                passed = true;
+                break;
+            }
+        }
+        assert_eq!(contacts, 0, "the pass touched the slower car");
+        assert!(passed, "the faster car never got past");
+    }
+
+    #[test]
+    fn f1ce_field_races_three_laps_cleanly() {
+        let track = Arc::new(crate::track::oval_track());
+        let spec = Arc::new(CarSpec::gen22(test_wheels(), 5.4, 1.9));
+        let field = (0..6)
+            .map(|index| {
+                ai(
+                    &format!("Driver {index}"),
+                    0.94 + index as f64 * 0.008,
+                    &spec,
+                )
+            })
+            .collect();
+        let mut race = Race::new(track.clone(), field, 3, 5);
+        race.set_ai_style(crate::ai::AiStyle::F1ce);
+        let mut contacts = 0;
+        let mut changes = 0;
+        let mut previous = race.order().to_vec();
+        while race.phase != Phase::Finished && race.time < 240.0 {
+            race.step(&[]);
+            contacts += car_contacts(&mut race);
+            if race.order() != previous.as_slice() {
+                changes += 1;
+                previous = race.order().to_vec();
+            }
+        }
+        assert_eq!(
+            race.phase,
+            Phase::Finished,
+            "the race did not finish in 4 minutes"
+        );
+        assert!(contacts <= 2, "{contacts} car contacts in three laps");
+        println!("order changes {changes}, contacts {contacts}");
+    }
+
+    fn alongside_cases(
+        spec: &Arc<CarSpec>,
+        cases: impl IntoIterator<Item = (f64, f64, f64, f64)>,
+        style: crate::ai::AiStyle,
+    ) {
         for (radius, offset, lead, speed) in cases {
             let track = Arc::new(crate::track::stadium(600.0, radius, Vec::new()));
             let mut race = Race::new(
                 track.clone(),
-                vec![ai("A", 0.95, &spec), ai("B", 0.97, &spec)],
+                vec![ai("A", 0.95, spec), ai("B", 0.97, spec)],
                 5,
                 3,
             );
+            race.set_ai_style(style);
             let s = 600.0 - 170.0;
             let line = track.racing_line.lateral_at(s);
             place(&track, &mut race.entrants[0].car, s + lead, line, speed);
@@ -1325,6 +1507,75 @@ mod racecraft {
 mod spa_overtaking {
     use super::*;
     use crate::car::spec::test_wheels;
+
+    /// `F1_ASSETS=assets cargo test -p racecraft-sim -- --ignored f1ce_field_races`.
+    #[test]
+    #[ignore]
+    fn f1ce_field_races_two_laps_on_every_circuit() {
+        let Ok(root) = std::env::var("F1_ASSETS") else {
+            return;
+        };
+        let spec = Arc::new(CarSpec::gen22(test_wheels(), 5.4, 1.9));
+        for name in ["spa", "silverstone", "bahrain", "cota"] {
+            let track = Arc::new(
+                Track::load(std::path::Path::new(&root).join("tracks").join(name))
+                    .expect("converted track"),
+            );
+            let field = (0..8)
+                .map(|index| EntrantConfig {
+                    name: format!("Driver {index}"),
+                    spec: spec.clone(),
+                    setup: Setup::default(),
+                    assists: Assists::default(),
+                    ai: Some(DriverProfile {
+                        pace: 0.985 - 0.012 * index as f64,
+                        aggression: 0.5,
+                        consistency: 0.9,
+                    }),
+                    human_slot: 0,
+                    livery: [1.0; 3],
+                })
+                .collect();
+            let mut race = Race::new(track.clone(), field, 2, 21);
+            race.set_ai_style(crate::ai::AiStyle::F1ce);
+            let (mut contacts, mut changes, mut offs) = (0, 0, 0usize);
+            let mut order = race.order().to_vec();
+            while race.phase != Phase::Finished && race.time < 600.0 {
+                race.step(&[]);
+                for entrant in &mut race.entrants {
+                    if entrant.car.impact > 0.0 {
+                        contacts += 1;
+                        entrant.car.impact = 0.0;
+                    }
+                    let p = entrant.car.track_position;
+                    if p.lateral.abs() > track.frame_at(p.s).half_width + 1.0
+                        && race.tick.is_multiple_of(360)
+                    {
+                        offs += 1;
+                    }
+                }
+                if race.order() != order.as_slice() {
+                    changes += 1;
+                    order = race.order().to_vec();
+                }
+            }
+            let best = race
+                .entrants
+                .iter()
+                .filter_map(|entrant| entrant.timing.best_lap)
+                .fold(f64::INFINITY, f64::min);
+            println!(
+                "{name}: finished={} time={:.0}s best_lap={best:.2}s order_changes={changes} impacts={contacts} off_track_seconds={offs}",
+                race.phase == Phase::Finished,
+                race.time
+            );
+            assert_eq!(
+                race.phase,
+                Phase::Finished,
+                "{name}: field did not finish two laps"
+            );
+        }
+    }
 
     #[test]
     #[ignore]
@@ -1938,7 +2189,7 @@ impl Race {
             e.car.assists.automatic_gears = true;
             e.car.assists.stability = AI_STABILITY;
             e.car.assists.auto_drs = true;
-            e.driver = Driver::Ai(Box::new(AiDriver::new(
+            let mut driver = AiDriver::new(
                 DriverProfile {
                     pace: 0.95,
                     aggression: 0.5,
@@ -1947,7 +2198,9 @@ impl Race {
                 &e.car,
                 &self.track,
                 slot as u64 + 1,
-            )));
+            );
+            driver.set_style(self.ai_style, &e.car, &self.track);
+            e.driver = Driver::Ai(Box::new(driver));
         }
     }
 }
@@ -2034,11 +2287,16 @@ mod spa_lines {
         let Some(track) = spa() else { return };
         let mut defensive_intents = 0;
         for seed in [2, 4, 6] {
-            // Close enough on pace that the cars stay together and one of
-            // them has to defend. A clearly faster car now gets by early
-            // (often at La Source on lap one) and pulls away, so the 0.93
-            // duel no longer produces a defence to check.
+            // Start with a real threat in the tow on Kemmel. A grid start
+            // can separate these two cars before either gets to defend.
             let mut race = duel_at(&track, seed, 0.985);
+            let line = track.racing_line.lateral_at(1930.);
+            for (entrant, (s, speed)) in race.entrants.iter_mut().zip([(1930., 75.), (1917., 76.5)])
+            {
+                super::racecraft::place(&track, &mut entrant.car, s, line, speed);
+                entrant.car.powertrain.gear = 8;
+            }
+            super::racecraft::start_racing(&mut race);
             // (car, apex, side) of every defensive move seen. Whichever car
             // is ahead may defend: the faster one often passes early and then
             // has to hold the slower one off.

@@ -1,14 +1,14 @@
 //! Capture-only driving script, so effects can be photographed without a
-//! person at the keyboard. `F1_SCRIPT="0:ai;9:0,1,0;10.5:1,0,0.4,1"` switches
+//! person at the keyboard. `F1_SCRIPT="0:ai;9:0,1,0;10.5:1,0,0.4"` switches
 //! at each race-clock second to the AI driver (`ai`) or to held
-//! `throttle,brake,steer[,handbrake]` inputs. Unset in normal play.
+//! `throttle,brake,steer` inputs. Unset in normal play.
 
 use racecraft_sim::{AiDriver, CarInput, DriverProfile, Race};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
     Ai,
-    Hold([f64; 4]),
+    Hold([f64; 3]),
 }
 
 #[derive(bevy::prelude::Resource, Default)]
@@ -29,7 +29,7 @@ impl Script {
             let step = if action.trim() == "ai" {
                 Step::Ai
             } else {
-                let mut values = [0.; 4];
+                let mut values = [0.; 3];
                 for (slot, value) in values.iter_mut().zip(action.split(',')) {
                     *slot = value.trim().parse().ok()?;
                 }
@@ -49,11 +49,10 @@ impl Script {
         let step = self.steps.iter().rev().find(|(at, _)| *at <= race.time)?.1;
         let car = &race.entrants[player].car;
         match step {
-            Step::Hold([throttle, brake, steer, handbrake]) => Some(Err(CarInput {
+            Step::Hold([throttle, brake, steer]) => Some(Err(CarInput {
                 throttle,
                 brake,
                 steer,
-                handbrake: handbrake > 0.5,
                 ..Default::default()
             })),
             Step::Ai => {
@@ -99,13 +98,13 @@ mod tests {
 
     #[test]
     fn script_parses_ai_and_held_inputs_and_rejects_garbage() {
-        let script = Script::parse("0:ai; 9.5:0,1,0;12:1,0,-0.4,1").unwrap();
+        let script = Script::parse("0:ai; 9.5:0,1,0;12:1,0,-0.4").unwrap();
         assert_eq!(
             script.steps,
             vec![
                 (0., Step::Ai),
-                (9.5, Step::Hold([0., 1., 0., 0.])),
-                (12., Step::Hold([1., 0., -0.4, 1.])),
+                (9.5, Step::Hold([0., 1., 0.])),
+                (12., Step::Hold([1., 0., -0.4])),
             ]
         );
         assert!(Script::parse("soon:ai").is_none());
