@@ -78,6 +78,16 @@ fn prepare(
             .round()
             .as_uvec2();
     }
+    // Keep the frozen frame and its live counterpart at the same resolution
+    // until Undo or a row change ends this comparison.
+    if enabled && menu.preview.baseline.is_some() && targets.images.is_some() {
+        if size.min_element() > 0 {
+            let p = &mut menu.preview;
+            p.live_aspect = size.x as f32 / size.y as f32;
+            p.aspect = p.live_aspect.min(p.frozen_aspect);
+        }
+        size = targets.size;
+    }
     if size != targets.size {
         if let Some(old) = targets.images.take() {
             for image in old {
@@ -98,6 +108,8 @@ fn prepare(
                     .map(|h| textures.add_image(EguiTextureHandle::Strong(h))),
             );
             menu.preview.aspect = size.x as f32 / size.y as f32;
+            menu.preview.frozen_aspect = menu.preview.aspect;
+            menu.preview.live_aspect = menu.preview.aspect;
             targets.images = Some(pair);
         }
     }
@@ -202,11 +214,24 @@ mod tests {
         app.update();
         let second = active(&app).unwrap();
         assert_ne!(first, second);
+        let baseline = app.world().resource::<Frontend>().video;
+        app.world_mut().resource_mut::<Frontend>().preview.baseline = Some(baseline);
         app.world_mut()
             .get_mut::<Window>(window)
             .unwrap()
             .resolution
             .set_physical_resolution(640, 480);
+        app.update();
+        assert_eq!(active(&app), Some(second));
+        let preview = &app.world().resource::<Frontend>().preview;
+        assert_eq!(preview.frozen_aspect, 16. / 9.);
+        assert_eq!(preview.live_aspect, 4. / 3.);
+        assert_eq!(preview.aspect, 4. / 3.);
+        assert_eq!(
+            app.world().resource::<Frontend>().preview.baseline,
+            Some(baseline)
+        );
+        app.world_mut().resource_mut::<Frontend>().preview.baseline = None;
         app.update();
         let resized = active(&app).unwrap();
         assert_ne!(second, resized);

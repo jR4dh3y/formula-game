@@ -3,6 +3,103 @@
 use bevy_egui::egui::{
     self, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Stroke, Vec2,
 };
+use std::sync::OnceLock;
+
+struct DiscLut {
+    unit: Vec<(f32, f32)>,
+    indices: Vec<u32>,
+}
+
+impl DiscLut {
+    fn build(n: u32) -> Self {
+        let mut unit = Vec::with_capacity(n as usize + 1);
+        for index in 0..=n {
+            let angle = index as f32 / n as f32 * std::f32::consts::TAU;
+            let (s, c) = angle.sin_cos();
+            unit.push((c, s));
+        }
+        let mut indices = Vec::with_capacity(n as usize * 3);
+        for index in 1..=n {
+            indices.extend_from_slice(&[0, index, index + 1]);
+        }
+        Self { unit, indices }
+    }
+}
+
+type RimStep = (f32, f32, [(f32, Color32); 7]);
+
+struct RimLut {
+    /// `(cos, sin, [(depth, color); 7])` per angular step.
+    steps: Vec<RimStep>,
+    indices: Vec<u32>,
+}
+
+impl RimLut {
+    fn build(n: u32) -> Self {
+        let mut steps = Vec::with_capacity(n as usize + 1);
+        let mut indices = Vec::with_capacity(n as usize * 6 * 6);
+        let stride = 7u32;
+        for i in 0..=n {
+            let angle = i as f32 / n as f32 * std::f32::consts::TAU;
+            let (y, x) = angle.sin_cos();
+            let light = -0.58 * x - 0.815 * y;
+            let glint = (0.84 * x - 0.543 * y).abs().powi(42);
+            let shine = light.abs().powi(18);
+            let front = light.max(0.);
+            let back = (-light).max(0.);
+            let raw = [
+                (0., 12.),
+                (0.13, 42. + 155. * front + 66. * shine),
+                (0.33, 24. + 84. * front + 125. * glint),
+                (0.55, 19. + 28. * back + 53. * glint),
+                (0.76, 34. + 130. * back + 85. * shine),
+                (0.92, 15. + 29. * back),
+                (1., 5.),
+            ];
+            let stops = raw.map(|(depth, luma)| {
+                (
+                    depth,
+                    Color32::from_rgb((luma * 0.96) as u8, luma as u8, (luma * 1.045) as u8),
+                )
+            });
+            steps.push((x, y, stops));
+            if i > 0 {
+                for j in 1..stride {
+                    let k = i * stride + j;
+                    indices.extend_from_slice(&[
+                        k - stride - 1,
+                        k - stride,
+                        k,
+                        k - stride - 1,
+                        k,
+                        k - 1,
+                    ]);
+                }
+            }
+        }
+        Self { steps, indices }
+    }
+}
+
+fn disc_lut(large: bool) -> &'static DiscLut {
+    static SMALL: OnceLock<DiscLut> = OnceLock::new();
+    static LARGE: OnceLock<DiscLut> = OnceLock::new();
+    if large {
+        LARGE.get_or_init(|| DiscLut::build(64))
+    } else {
+        SMALL.get_or_init(|| DiscLut::build(24))
+    }
+}
+
+fn rim_lut(large: bool) -> &'static RimLut {
+    static SMALL: OnceLock<RimLut> = OnceLock::new();
+    static LARGE: OnceLock<RimLut> = OnceLock::new();
+    if large {
+        LARGE.get_or_init(|| RimLut::build(128))
+    } else {
+        SMALL.get_or_init(|| RimLut::build(24))
+    }
+}
 
 pub enum Align {
     Left,
@@ -94,59 +191,35 @@ impl Hud {
 
     /// A radial material ramp for dial faces, turned hubs and lamp lenses.
     pub fn disc(&self, center: (f32, f32), radius: f32, inner: Color32, outer: Color32) {
+        let lut = disc_lut(radius > 30.);
         let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(lut.unit.len() + 1);
         mesh.colored_vertex(Pos2::new(center.0, center.1), inner);
-        for index in 0..=96 {
-            let angle = index as f32 / 96. * std::f32::consts::TAU;
+        for &(c, s) in &lut.unit {
             mesh.colored_vertex(
-                Pos2::new(
-                    center.0 + radius * angle.cos(),
-                    center.1 + radius * angle.sin(),
-                ),
+                Pos2::new(center.0 + radius * c, center.1 + radius * s),
                 outer,
             );
         }
-        for index in 1..=96 {
-            mesh.add_triangle(0, index, index + 1);
-        }
+        mesh.indices.extend_from_slice(&lut.indices);
         self.painter.add(egui::Shape::mesh(mesh));
     }
     /// Concentric facets of turned metal. Opposed facets catch the same
     /// overhead light on opposite sides of the rim.
     pub fn rim(&self, center: (f32, f32), r: f32, width: f32) {
+        let lut = rim_lut(r > 20.);
         let mut mesh = egui::Mesh::default();
-        let n = if r > 20. { 128 } else { 24 };
-        for i in 0..=n {
-            let angle = i as f32 / n as f32 * std::f32::consts::TAU;
-            let (y, x) = angle.sin_cos();
-            let light = -0.58 * x - 0.815 * y;
-            let glint = (0.84 * x - 0.543 * y).abs().powi(42);
-            let shine = light.abs().powi(18);
-            let front = light.max(0.);
-            let back = (-light).max(0.);
-            let stops = [
-                (0., 12.),
-                (0.13, 42. + 155. * front + 66. * shine),
-                (0.33, 24. + 84. * front + 125. * glint),
-                (0.55, 19. + 28. * back + 53. * glint),
-                (0.76, 34. + 130. * back + 85. * shine),
-                (0.92, 15. + 29. * back),
-                (1., 5.),
-            ];
-            let stride = stops.len() as u32;
-            for (j, (depth, luma)) in stops.into_iter().enumerate() {
+        mesh.vertices.reserve(lut.steps.len() * 7);
+        for &(x, y, stops) in &lut.steps {
+            for (depth, color) in stops {
                 let radius = r - depth * width;
                 mesh.colored_vertex(
                     Pos2::new(center.0 + x * radius, center.1 + y * radius),
-                    Color32::from_rgb((luma * 0.96) as u8, luma as u8, (luma * 1.045) as u8),
+                    color,
                 );
-                if i > 0 && j > 0 {
-                    let k = i * stride + j as u32;
-                    mesh.add_triangle(k - stride - 1, k - stride, k);
-                    mesh.add_triangle(k - stride - 1, k, k - 1);
-                }
             }
         }
+        mesh.indices.extend_from_slice(&lut.indices);
         self.painter.add(egui::Shape::mesh(mesh));
     }
 
@@ -238,32 +311,65 @@ impl Hud {
             };
         let y = position.1;
         let off = Color32::from_rgb(28, 29, 28);
+        let mut bars = egui::Mesh::default();
+        let w = height * 0.58;
+        let t = height * 0.095;
+        let mid = height * 0.5;
+        let mut push_hex = |pts: [Pos2; 6], fill: Color32| {
+            let base = bars.vertices.len() as u32;
+            for pt in pts {
+                bars.colored_vertex(pt, fill);
+            }
+            bars.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base,
+                base + 2,
+                base + 3,
+                base,
+                base + 3,
+                base + 4,
+                base,
+                base + 4,
+                base + 5,
+            ]);
+            // Feather the outside of each convex bar within the same mesh.
+            let fringe = 0.5 / self.painter.ctx().pixels_per_point();
+            for i in 0..6 {
+                let a = (pts[i] - pts[(i + 5) % 6]).normalized();
+                let b = (pts[(i + 1) % 6] - pts[i]).normalized();
+                let normal = (a + b).normalized().rot90();
+                bars.colored_vertex(pts[i] + normal * fringe, Color32::TRANSPARENT);
+                let j = base + i as u32;
+                let k = base + ((i + 1) % 6) as u32;
+                bars.indices
+                    .extend_from_slice(&[j, j + 6, k + 6, j, k + 6, k]);
+            }
+        };
         for ch in text.chars() {
             let mask = segment_mask(ch);
-            let w = height * 0.58;
-            let t = height * 0.095;
-            let mid = height * 0.5;
-            let horizontal = |cy: f32| {
-                vec![
-                    Pos2::new(x + t * 0.55, cy),
-                    Pos2::new(x + t * 1.35, cy - t * 0.5),
-                    Pos2::new(x + w - t * 1.35, cy - t * 0.5),
-                    Pos2::new(x + w - t * 0.55, cy),
-                    Pos2::new(x + w - t * 1.35, cy + t * 0.5),
-                    Pos2::new(x + t * 1.35, cy + t * 0.5),
-                ]
-            };
-            let vertical = |cx: f32, top: f32, bottom: f32| {
-                vec![
-                    Pos2::new(cx, top),
-                    Pos2::new(cx + t * 0.5, top + t * 0.65),
-                    Pos2::new(cx + t * 0.5, bottom - t * 0.65),
-                    Pos2::new(cx, bottom),
-                    Pos2::new(cx - t * 0.5, bottom - t * 0.65),
-                    Pos2::new(cx - t * 0.5, top + t * 0.65),
-                ]
-            };
             if mask != 0 {
+                let horizontal = |cy: f32| {
+                    [
+                        Pos2::new(x + t * 0.55, cy),
+                        Pos2::new(x + t * 1.35, cy - t * 0.5),
+                        Pos2::new(x + w - t * 1.35, cy - t * 0.5),
+                        Pos2::new(x + w - t * 0.55, cy),
+                        Pos2::new(x + w - t * 1.35, cy + t * 0.5),
+                        Pos2::new(x + t * 1.35, cy + t * 0.5),
+                    ]
+                };
+                let vertical = |cx: f32, top: f32, bottom: f32| {
+                    [
+                        Pos2::new(cx, top),
+                        Pos2::new(cx + t * 0.5, top + t * 0.65),
+                        Pos2::new(cx + t * 0.5, bottom - t * 0.65),
+                        Pos2::new(cx, bottom),
+                        Pos2::new(cx - t * 0.5, bottom - t * 0.65),
+                        Pos2::new(cx - t * 0.5, top + t * 0.65),
+                    ]
+                };
                 for (bit, polygon) in [
                     horizontal(y + t * 0.5),
                     vertical(x + w - t * 0.5, y + t * 0.8, y + mid - t * 0.25),
@@ -276,11 +382,7 @@ impl Hud {
                 .into_iter()
                 .enumerate()
                 {
-                    self.painter.add(egui::Shape::convex_polygon(
-                        polygon,
-                        if mask & (1 << bit) != 0 { color } else { off },
-                        Stroke::NONE,
-                    ));
+                    push_hex(polygon, if mask & (1 << bit) != 0 { color } else { off });
                 }
             } else {
                 match ch {
@@ -333,6 +435,9 @@ impl Hud {
                 }
             }
             x += advance(ch);
+        }
+        if !bars.vertices.is_empty() {
+            self.painter.add(egui::Shape::mesh(bars));
         }
     }
     /// Whether every character has a seven-segment form.

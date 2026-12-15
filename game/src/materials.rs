@@ -201,20 +201,23 @@ fn satin_paint(name: &str) -> bool {
         .any(|part| name.contains(part))
 }
 
-fn body_paint(name: &str) -> bool {
-    ["paint", "decal", "number", "redbull_color", "chassis"]
-        .iter()
-        .any(|part| name.contains(part))
-        || matches!(name, "body" | "body_slice")
+// Only unpainted fallback bodies and legacy liveries need a synthetic finish.
+// GEN26 exports carry team-specific metallic, roughness and clearcoat values.
+fn needs_lacquer(name: &str) -> bool {
+    name.starts_with("source_paint_") || matches!(name, "body" | "body_slice")
 }
 
 fn lacquer(material: &mut StandardMaterial, cinematic: bool) {
     material.metallic = 0.;
     material.reflectance = if cinematic { 0.48 } else { 0.44 };
     material.perceptual_roughness = if cinematic { 0.22 } else { 0.30 };
-    // Bevy 0.20's normal prepass initializes N but skips clearcoat_N.
-    // Use one specular lobe so highlights follow the surface with SSAO too.
     material.clearcoat = 0.;
+}
+
+pub(crate) fn tyre_surface(lowercase_name: &str) -> bool {
+    ["tyre", "tire_", "tread", "sidewall"]
+        .iter()
+        .any(|part| lowercase_name.contains(part))
 }
 
 pub(crate) fn calibrate(name: &str, material: &mut StandardMaterial) {
@@ -233,49 +236,65 @@ pub(crate) fn calibrate(name: &str, material: &mut StandardMaterial) {
         lacquer(material, false);
         return;
     }
+    let part = name.split('.').next().unwrap_or(name);
+    if matches!(
+        part,
+        "source_Fabric 02"
+            | "source_Black plastic PL"
+            | "source_PP"
+            | "source_blacklather"
+            | "source_leather2"
+            | "gp21_cinture"
+            | "cockpit_foam"
+            | "cockpit_black_s"
+            | "sw_plastic_black"
+            | "rtt_sw_handles"
+            | "rtt_sw_buttons"
+    ) {
+        // Some packed trim maps drive roughness almost to zero.
+        material.metallic_roughness_texture = None;
+        material.metallic = 0.;
+        material.clearcoat = 0.;
+        material.reflectance = 0.18;
+        material.perceptual_roughness = 0.86;
+        return;
+    }
+    if part.ends_with("_wheel_hub") || part == "force_india_wheel" {
+        material.metallic_roughness_texture = None;
+        material.metallic = 0.65;
+        material.perceptual_roughness = 0.52;
+        return;
+    }
     // Other Gen22 PBR values and texture maps are authored by the exporter.
     if name.starts_with("source_") || name.starts_with("wheel_") {
         return;
     }
     let name = name.to_ascii_lowercase();
-    // Imported exporter specular colors can exceed 1.0 (up to 12 on the RB6 visor).
-    material.specular_tint = Color::WHITE;
     if name.contains("mirror") {
         material.metallic = 1.;
         material.perceptual_roughness = 0.12;
         material.reflectance = 0.5;
-    } else if ["tyre", "tire_", "tread", "sidewall"]
-        .iter()
-        .any(|part| name.contains(part))
-    {
+    } else if tyre_surface(&name) {
         material.metallic = 0.;
-        // A polished rolling band gives the slick a rounded highlight.
-        material.perceptual_roughness = if name.contains("tread") { 0.55 } else { 0.76 };
-        material.reflectance = if name.contains("tread") { 0.61 } else { 0.46 };
+        // Red Bull shares one material across tread and sidewall. Keep the
+        // rubber response consistent on chassis with separate tread meshes.
+        material.perceptual_roughness = 0.89;
+        material.reflectance = 0.18;
+        material.metallic_roughness_texture = None;
         material.clearcoat = 0.;
     } else if matches!(name.as_str(), "suit" | "rubber" | "brake") {
         material.metallic = 0.;
         material.perceptual_roughness = 0.8;
         material.reflectance = 0.25;
-    } else if matches!(name.as_str(), "rim" | "metal")
-        || name.contains("_wheel_hub")
-        || name.ends_with("_wheel")
-    {
+    } else if matches!(name.as_str(), "rim" | "metal") || name.ends_with("_wheel") {
         material.metallic = 0.72;
         material.perceptual_roughness = 0.28;
-    } else if name.contains("carbon") {
-        material.metallic = 0.;
-        material.perceptual_roughness = if name.contains("gloss") { 0.26 } else { 0.38 };
-        material.reflectance = 0.39;
-    } else if body_paint(&name) {
+    } else if needs_lacquer(&name) {
         lacquer(material, false);
     } else if name.contains("glass") {
         material.metallic = 0.;
         material.perceptual_roughness = 0.18;
         material.reflectance = 0.5;
-    } else {
-        material.perceptual_roughness = material.perceptual_roughness.max(0.4);
-        material.reflectance = material.reflectance.clamp(0.2, 0.5);
     }
 }
 
@@ -301,11 +320,9 @@ pub fn finishes(
             material.clearcoat = 0.;
             material.perceptual_roughness = SATIN_ROUGHNESS;
             material.reflectance = SATIN_REFLECTANCE;
-        } else if body_paint(&name) {
+        } else if needs_lacquer(&name) {
             lacquer(&mut material, enabled);
         } else if name == "tyre" {
-            // Rubber is matte; a glossy tyre mirrors the sky and reads grey.
-            material.perceptual_roughness = 0.85;
             // The baked rubber (about 0.04 linear) reads charcoal next to the
             // asphalt; take it to about 0.028 while the compound stripe stays
             // clearly yellow, white or red.
@@ -620,17 +637,46 @@ mod tests {
     }
 
     #[test]
+    fn trim_cannot_pick_up_gloss_from_packed_maps() {
+        for part in [
+            "cockpit_foam.001",
+            "source_PP",
+            "gp21_cinture",
+            "rtt_sw_handles",
+        ] {
+            let mut m = StandardMaterial {
+                metallic_roughness_texture: Some(default()),
+                ..default()
+            };
+            calibrate(part, &mut m);
+            assert!(m.metallic_roughness_texture.is_none());
+            assert!(m.perceptual_roughness > 0.8 && m.reflectance < 0.2);
+        }
+    }
+
+    #[test]
     fn source_pbr_survives_runtime_preparation() {
         for name in [
             "source_BMD_Brass",
             "source_Translucent Plastic_red",
             "wheel_legends",
+            "redbull_paint.007",
+            "redbull_decals.005",
+            "redbull_color.005",
+            "sf25_paints",
+            "mercedes_carbon3.007",
+            "chasis.002",
+            "chassis2",
+            "carbon",
+            "sauber_number_27.005",
         ] {
             let mut material = StandardMaterial {
                 base_color: Color::srgb(0.1, 0.02, 0.01),
                 metallic: 1.,
                 perceptual_roughness: 0.18,
                 clearcoat: 0.25,
+                clearcoat_perceptual_roughness: 0.04,
+                reflectance: 0.2,
                 emissive: LinearRgba::rgb(0.12, 0.01, 0.01),
                 ..default()
             };
@@ -639,7 +685,13 @@ mod tests {
             assert_eq!(material.base_color, expected.base_color);
             assert_eq!(material.metallic, expected.metallic);
             assert_eq!(material.perceptual_roughness, expected.perceptual_roughness);
+            assert!(!needs_lacquer(name));
+            assert_eq!(material.reflectance, expected.reflectance);
             assert_eq!(material.clearcoat, expected.clearcoat);
+            assert_eq!(
+                material.clearcoat_perceptual_roughness,
+                expected.clearcoat_perceptual_roughness
+            );
             assert_eq!(material.emissive, expected.emissive);
         }
     }
@@ -665,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn paint_is_dielectric_and_rubber_has_a_dielectric_sheen() {
+    fn fallback_paint_is_dielectric() {
         let mut paint = StandardMaterial {
             metallic: 0.8,
             perceptual_roughness: 0.,
@@ -677,21 +729,36 @@ mod tests {
         assert_eq!(paint.base_color, color);
         assert_eq!(paint.metallic, 0.);
         assert!(paint.perceptual_roughness >= 0.3);
-        for (name, roughness, reflectance) in [
-            ("tyre", 0.76, 0.46),
-            ("TIRE_TREAD", 0.55, 0.61),
-            ("tread_medium.007", 0.55, 0.61),
-            ("sidewall.007", 0.76, 0.46),
+    }
+
+    #[test]
+    fn tyre_rubber_stays_matte_without_losing_artwork() {
+        for name in [
+            "tyre",
+            "TIRE_TREAD",
+            "TIRE_SIDES.002",
+            "tyre_sides",
+            "tyre_tread.001",
+            "tread_medium.010",
+            "sidewall.007",
         ] {
             let mut tyre = StandardMaterial {
                 base_color: Color::linear_rgb(0.04, 0.04, 0.04),
+                base_color_texture: Some(default()),
+                normal_map_texture: Some(default()),
+                metallic_roughness_texture: Some(default()),
+                clearcoat: 1.,
                 ..default()
             };
             let rubber = tyre.base_color;
             calibrate(name, &mut tyre);
             assert_eq!(tyre.base_color, rubber);
-            assert_eq!(tyre.perceptual_roughness, roughness);
-            assert_eq!(tyre.reflectance, reflectance);
+            assert!(tyre.base_color_texture.is_some());
+            assert!(tyre.normal_map_texture.is_some());
+            assert!(tyre.metallic_roughness_texture.is_none());
+            assert!(tyre.perceptual_roughness >= 0.85);
+            assert!(tyre.reflectance <= 0.2);
+            assert_eq!(tyre.clearcoat, 0.);
             assert_eq!(tyre.metallic, 0.);
         }
     }

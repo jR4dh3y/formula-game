@@ -308,6 +308,42 @@ def place(mesh, root, height, width, normal=up):
     stats[mesh.name] += 1
 
 
+def dry_surfaces():
+    """Bake dry aggregate and painted kerb roughness into the original UVs."""
+    for mat in bpy.data.materials:
+        name = mat.name.lower()
+        kerb = name.startswith("ground:spa-curb")
+        if not kerb and not name.startswith(
+            ("ground:spa-asphalt", "ground:spa-asph-start", "ground:spa-road-pit")
+        ):
+            continue
+        nodes = mat.node_tree.nodes
+        bsdf = nodes.get("Principled BSDF")
+        source = next(n.image for n in nodes if n.type == "TEX_IMAGE")
+        width, height = source.size
+        pixels = np.empty((height, width, 4), dtype="f")
+        source.pixels.foreach_get(pixels.ravel())
+        stride = max(1, max(width, height) // 1024)
+        rgba = pixels[::stride, ::stride].copy()
+        value = rgba[:, :, :3].mean(axis=2)
+        # Slightly smoother paint, with no mirror-like patches on white stripes.
+        roughness = (0.86 if kerb else 0.94) - 0.05 * np.sqrt(value)
+        rgba[:, :, :3] = roughness[:, :, None]
+        rgba[:, :, 3] = 1
+        image = bpy.data.images.new(
+            mat.name + "_roughness", rgba.shape[1], rgba.shape[0], alpha=False
+        )
+        image.colorspace_settings.name = "Non-Color"
+        image.pixels.foreach_set(rgba.ravel())
+        image.pack()
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        texture.location = (-650, -450)
+        mat.node_tree.links.new(texture.outputs["Color"], bsdf.inputs["Roughness"])
+        bsdf.inputs["Metallic"].default_value = 0
+        bsdf.inputs["Specular IOR Level"].default_value = 0.14 if kerb else 0.10
+
+
 def build(library, track):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(library / "source.glb"))
@@ -323,6 +359,7 @@ def build(library, track):
             if mat.name in mesh.materials:
                 for point in mesh.uv_layers.active.data:
                     point.uv.x *= 0.5
+    dry_surfaces()
     board = bpy.data.materials["LOGO-Foda-phone"]
     node = next(n for n in board.node_tree.nodes if n.type == "TEX_IMAGE")
     node.image = bpy.data.images.load(str(library / "board.jpg"))

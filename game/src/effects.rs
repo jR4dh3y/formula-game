@@ -96,6 +96,14 @@ impl Material for ParticleMaterial {
             AlphaMode::Premultiplied
         }
     }
+    fn depth_bias(&self) -> f32 {
+        // Sort airborne effects after the transparent road overlays. Otherwise
+        // the contact shade and skid marks darken smoke in front of the car,
+        // cutting the wheel silhouette out of the cloud. This only offsets
+        // the sort key; opaque geometry still clips the volume per pixel.
+        // A circuit-wide decal can have its sort centre kilometres away.
+        16_384.
+    }
     fn enable_prepass() -> bool {
         false
     }
@@ -133,7 +141,7 @@ pub struct Resources {
 /// Colour, and optical thickness (smoke and dust) or radiance (sparks), of each airborne kind.
 const TINTS: [Vec4; 4] = [
     // Burnt rubber smoke is a slightly blue white.
-    Vec4::new(0.5, 0.505, 0.52, 0.56),
+    Vec4::new(0.62, 0.65, 0.69, 1.45),
     Vec4::new(0.32, 0.27, 0.16, 0.62),
     Vec4::new(0.48, 0.39, 0.26, 0.84),
     // Written to the frame as is: far past white, so bloom picks it up.
@@ -317,6 +325,10 @@ impl Particle {
         self.kind == Kind::Spark
     }
 
+    pub fn is_smoke(&self) -> bool {
+        self.kind == Kind::Smoke
+    }
+
     #[cfg(test)]
     pub fn label(&self) -> &'static str {
         match self.kind {
@@ -336,6 +348,15 @@ impl Particle {
             age
         };
         Vec3::new(self.velocity.x, 0., self.velocity.z) * reach
+    }
+
+    fn roll(&self, seconds: f32) -> f32 {
+        if !self.is_smoke() {
+            return 0.;
+        }
+        let t = (seconds / (0.075 * self.life as f32)).clamp(0., 1.);
+        let strength = f32::from(self.strength) / 255.;
+        t * t * (3. - 2. * t) * strength * (0.7 + 0.6 * f32::from(self.seed) / 255.)
     }
 
     /// Radius of a puff at `age` seconds: a quick swell that keeps creeping.
@@ -360,7 +381,11 @@ impl Particle {
         let lift = if dust {
             (lift * 0.73 - 0.16 * age * age).max(0.025)
         } else {
-            lift
+            // The tyre entrains the plume immediately. The fast upward
+            // motion dies away behind the wheel, leaving buoyancy and wake.
+            let speed = self.velocity.with_y(0.).length();
+            let roll_up = (speed * 0.033).min(0.65) * (1. - (-12. * age).exp());
+            lift + roll_up * (0.7 + 0.3 * f32::from(self.seed) / 255.)
         };
         self.origin + self.drift(age) + Vec3::new(0.45, 0., 0.3) * age + Vec3::Y * lift + eddy
     }
@@ -432,8 +457,7 @@ fn slipping(speed: f64, locked: bool, spinning: bool, sliding: f64) -> bool {
     spinning || (locked && speed > 3.) || (sliding > 0.95 && speed > 8.)
 }
 
-/// A tyre's slide heat after the elapsed race time. A brief lock-up or a
-/// launch only wisps; a held slide or burnout builds into thick smoke.
+/// Accumulate heat during sustained slip and cool the tyre when it grips.
 fn warm(heat: f32, slipping: bool, elapsed: f32) -> f32 {
     let step = if slipping {
         1. / SMOKE_BUILD
@@ -441,6 +465,18 @@ fn warm(heat: f32, slipping: bool, elapsed: f32) -> f32 {
         -1. / SMOKE_COOL
     };
     (heat + step * elapsed).clamp(0., 1.)
+}
+
+/// A locked tyre at racing speed abrades immediately. Scale that extra
+/// smoke with road speed and contact time, keeping ordinary scrub faint.
+fn smoke_build(heat: f32, locked: bool, speed: f32) -> f32 {
+    let sustained = 0.1 + 0.9 * heat * heat;
+    if !locked {
+        return sustained;
+    }
+    let speed_factor = ((speed - 8.) / 42.).clamp(0., 1.);
+    let onset = (heat * SMOKE_BUILD / 0.18).min(1.);
+    sustained.max(0.1 + 0.64 * speed_factor * onset)
 }
 
 /// How hard the plank is striking the road, 0.25..1, if it is at all.
@@ -666,7 +702,10 @@ pub fn update(
                     });
             }
             _ => {
-                let centre = particle.puff(seconds);
+                // Let the wake expand the dense core away from the contact
+                // patch. Include that expansion in the mesh bounds for culling.
+                let roll = particle.roll(seconds);
+                let centre = particle.puff(seconds) + Vec3::Y * (0.78 * roll);
                 // Reserve faded, older parcels for reuse during sustained
                 // slides. New tyre contact takes priority over distant tails.
                 if age > 0.20 {
@@ -688,7 +727,7 @@ pub fn update(
                 transform.scale = Vec3::splat(if age < 0. {
                     1e-4
                 } else {
-                    particle.puff_radius(seconds) * 2.
+                    (particle.puff_radius(seconds) + 0.43 * roll) * 2.
                 });
                 if age >= 0. {
                     let flow = particle.velocity.with_y(0.);
@@ -882,9 +921,11 @@ pub fn update(
                 _ => continue,
             };
             let smoke = kind == Kind::Smoke;
-            // A locked or spinning tyre pours smoke once it is hot; one merely
-            // past its grip, or only just sliding, wisps.
-            let build = if smoke { 0.1 + 0.9 * heat * heat } else { 1. };
+            let build = if smoke {
+                smoke_build(heat, wheel.locked, velocity.length())
+            } else {
+                0.
+            };
             let strength = if !smoke {
                 (car.speed() as f32 / 35.).clamp(0.35, 1.)
             } else if wheel.locked || wheel.spinning {
@@ -948,7 +989,7 @@ pub fn update(
                         + Vec3::Y * if smoke { 0.16 + 0.32 * roll(5) } else { 0.15 },
                     radius: 0.27 + 0.06 * roll(6),
                     growth: if smoke {
-                        (3.6 + 1.6 * roll(7)) * (0.3 + 0.7 * heat)
+                        (3.6 + 1.6 * roll(7)) * (0.3 + 0.7 * heat.max(build))
                     } else {
                         2.4
                     },
@@ -1073,6 +1114,33 @@ mod tests {
             heat = warm(heat, false, 1. / RATE as f32);
         }
         assert_eq!(heat, 0.);
+    }
+
+    #[test]
+    fn hard_lockups_form_an_airborne_plume_before_the_tyre_heats_up() {
+        let heat = warm(0., true, 0.2);
+        let build = smoke_build(heat, true, 55.);
+        assert!(build > 0.65 && build < 1.);
+        assert!(smoke_build(heat, false, 55.) < 0.15);
+        assert!(smoke_build(heat, true, 9.) < 0.15);
+        assert_eq!(smoke_build(1., true, 55.), 1.);
+        let smoke = Particle {
+            kind: Kind::Smoke,
+            radius: 0.30,
+            growth: 2.9,
+            drag: 2.6,
+            ..spark(Vec3::new(16.5, 0.2, 0.))
+        };
+        let dust = Particle {
+            kind: Kind::Grass,
+            ..smoke.clone()
+        };
+        assert_eq!(smoke.puff(0.), smoke.origin);
+        assert_eq!(smoke.roll(0.), 0.);
+        assert!(smoke.roll(0.1) > 0.6);
+        assert_eq!(dust.roll(0.1), 0.);
+        assert!(smoke.puff(0.1).y - smoke.origin.y > 0.35);
+        assert!(smoke.puff(0.1).y > dust.puff(0.1).y + 0.25);
     }
 
     #[test]
