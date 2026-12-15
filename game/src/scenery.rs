@@ -81,7 +81,7 @@ pub type FoliageMaterial = ExtendedMaterial<StandardMaterial, PrepassedFoliage>;
 /// updates `diffuse_transmission` live.
 #[derive(Resource, Default)]
 pub struct FoliageMaterials {
-    canopy: Vec<Handle<FoliageMaterial>>,
+    canopy: Vec<AssetId<FoliageMaterial>>,
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,12 +114,6 @@ impl Plugin for SceneryPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FoliageMaterials>()
             .init_resource::<SceneryWarmupState>()
-            .add_systems(
-                PostUpdate,
-                select_crowns
-                    .after(TransformSystems::Propagate)
-                    .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
-            )
             .add_plugins(MaterialPlugin::<FoliageMaterial>::default())
             .add_systems(
                 Update,
@@ -131,69 +125,6 @@ impl Plugin for SceneryPlugin {
     }
 }
 
-/// All levels share a pivot and the bounds of their original model. Keep
-/// just one mesh in Bevy's per-view visibility and extraction queries.
-struct CrownLevel {
-    mesh: Handle<Mesh>,
-    end_squared: f32,
-    layout: Option<u8>,
-}
-
-struct Crown {
-    entity: Entity,
-    position: Vec3A,
-    model: usize,
-    active: usize,
-}
-
-#[derive(Component, Default)]
-struct Forest {
-    trees: Vec<Crown>,
-    models: Vec<(Handle<FoliageMaterial>, Vec<CrownLevel>)>,
-}
-
-fn select_crowns(
-    views: Query<(&Camera, &GlobalTransform, Option<&RenderLayers>), With<Camera3d>>,
-    mut forests: Query<&mut Forest>,
-    mut trees: Query<(&mut Mesh3d, &mut Visibility)>,
-) {
-    let eyes: Vec<_> = views
-        .iter()
-        .filter(|(camera, _, layers)| {
-            camera.is_active && layers.is_none_or(|l| l.intersects(&RenderLayers::default()))
-        })
-        .map(|(_, transform, _)| transform.translation_vec3a())
-        .collect();
-    for mut forest in &mut forests {
-        let Forest {
-            trees: entries,
-            models,
-        } = &mut *forest;
-        for tree in entries {
-            // Use the most detailed mesh needed by any active view, including
-            // rear-view mirrors. Do not let an inactive camera pin a near LOD.
-            let distance = eyes
-                .iter()
-                .map(|eye| tree.position.distance_squared(*eye))
-                .fold(f32::INFINITY, f32::min);
-            let levels = &models[tree.model].1;
-            let next = levels.partition_point(|level| level.end_squared <= distance);
-            if tree.active == next {
-                continue;
-            }
-            if let Ok((mut mesh, mut visibility)) = trees.get_mut(tree.entity) {
-                if let Some(level) = levels.get(next) {
-                    mesh.0 = level.mesh.clone();
-                    visibility.set_if_neq(Visibility::Inherited);
-                } else {
-                    *visibility = Visibility::Hidden;
-                }
-                tree.active = next;
-            }
-        }
-    }
-}
-
 /// Draw subpixel warmup samples of every distinct scenery pipeline
 /// (`FoliageMaterial`, `TracksideMaterial`, and compressed `StandardMaterial`
 /// meshes) right after scene load so no Vulkan shader compiles mid-race.
@@ -202,17 +133,24 @@ fn warm_scenery_pipelines(
     mut commands: Commands,
     session: Res<Session>,
     mut state: ResMut<SceneryWarmupState>,
-    forests: Query<&Forest>,
+    foliage: Query<(
+        &Mesh3d,
+        &MeshMaterial3d<FoliageMaterial>,
+        Option<&CompressedScenery>,
+        Option<&VisibilityRange>,
+    )>,
     trackside: Query<(
         &Mesh3d,
         &MeshMaterial3d<TracksideMaterial>,
         Option<&CompressedScenery>,
+        Option<&VisibilityRange>,
     )>,
     standard: Query<
         (
             &Mesh3d,
             &MeshMaterial3d<StandardMaterial>,
             Option<&CompressedScenery>,
+            Option<&VisibilityRange>,
         ),
         Without<RenderLayers>,
     >,
@@ -237,37 +175,48 @@ fn warm_scenery_pipelines(
     let point = (eye + (target - eye).normalize_or_zero() * 2.0).as_vec3();
     if !state.spawned {
         state.spawned = true;
-        let sample = || {
+        let sample = |fading: bool| {
+            // Exercise the dithered pipeline at two metres even for distant
+            // trees. The original distance band would cull these samples.
+            let range = if fading {
+                VisibilityRange {
+                    start_margin: 0.0..1.0,
+                    end_margin: 3.0..4.0,
+                    use_aabb: false,
+                }
+            } else {
+                VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: f32::MAX..f32::MAX,
+                    use_aabb: false,
+                }
+            };
             (
                 SceneryWarmup,
-                Transform::from_translation(point).with_scale(Vec3::splat(0.0001)),
+                range,
+                Transform::from_translation(point).with_scale(Vec3::splat(1e-8)),
                 NoFrustumCulling,
             )
         };
         let mut seen_foliage = HashSet::new();
-        for forest in &forests {
-            for (material, levels) in &forest.models {
-                for level in levels {
-                    if seen_foliage.insert((material.id(), level.layout)) {
-                        commands.spawn((
-                            sample(),
-                            Mesh3d(level.mesh.clone()),
-                            MeshMaterial3d(material.clone()),
-                        ));
-                    }
-                }
+        for (mesh, mat, layout, range) in &foliage {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_foliage.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone()));
             }
         }
         let mut seen_trackside = HashSet::new();
-        for (mesh, mat, layout) in &trackside {
-            if seen_trackside.insert((mat.0.id(), layout.copied())) {
-                commands.spawn((sample(), mesh.clone(), mat.clone(), MeshTag::new(0)));
+        for (mesh, mat, layout, range) in &trackside {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_trackside.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone(), MeshTag::new(0)));
             }
         }
         let mut seen_std = HashSet::new();
-        for (mesh, mat, layout) in &standard {
-            if seen_std.insert((mat.0.id(), layout.copied())) {
-                commands.spawn((sample(), mesh.clone(), mat.clone()));
+        for (mesh, mat, layout, range) in &standard {
+            let fading = range.is_some_and(|r| !r.is_abrupt());
+            if seen_std.insert((mat.0.id(), layout.copied(), fading)) {
+                commands.spawn((sample(fading), mesh.clone(), mat.clone()));
             }
         }
     }
@@ -283,7 +232,7 @@ fn sync_foliage_detail(
     mut materials: ResMut<Assets<FoliageMaterial>>,
     mut applied: Local<Option<bool>>,
 ) {
-    registry.canopy.retain(|h| materials.contains(h));
+    registry.canopy.retain(|h| materials.contains(*h));
     let enabled = frontend.video.surface_detail;
     if *applied == Some(enabled) {
         return;
@@ -291,7 +240,7 @@ fn sync_foliage_detail(
     *applied = Some(enabled);
     let transmission = if enabled { 0.13 } else { 0.0 };
     for handle in &registry.canopy {
-        if let Some(mut mat) = materials.get_mut(handle) {
+        if let Some(mut mat) = materials.get_mut(*handle) {
             mat.base.diffuse_transmission = transmission;
         }
     }
@@ -358,7 +307,7 @@ impl ShadowChunk {
             self.positions.push(wp.to_array());
             self.normals.push(wn.to_array());
         }
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             if flip {
                 self.indices
                     .extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
@@ -448,7 +397,7 @@ impl SceneryTile {
             }
         }
         self.indices.reserve(geo.indices.len());
-        for tri in geo.indices.chunks_exact(3) {
+        for tri in geo.indices.as_chunks::<3>().0 {
             if flip {
                 self.indices
                     .extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
@@ -576,6 +525,37 @@ struct MergeSpec {
     no_shadow_receiver: bool,
 }
 
+fn crown_range(from: f32, to: f32) -> VisibilityRange {
+    let transition = |distance: f32| {
+        let half = (distance * 0.14).min(45.);
+        (distance - half)..(distance + half)
+    };
+    VisibilityRange {
+        start_margin: transition(from),
+        end_margin: match to {
+            760. => 650.0..760.0,
+            1250. => 1100.0..1250.0,
+            _ => transition(to),
+        },
+        use_aabb: false,
+    }
+}
+
+pub(crate) fn scenery_range(material: &str) -> Option<VisibilityRange> {
+    let end_margin = match material {
+        "race_flag" => 275.0..370.0,
+        "verge" => 78.0..122.0,
+        "undergrowth" => 175.0..260.0,
+        "trunk" => 560.0..760.0,
+        _ => return crate::trackside::crowd_range(material),
+    };
+    Some(VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin,
+        use_aabb: false,
+    })
+}
+
 fn merge_spec(material: &str) -> Option<MergeSpec> {
     match material {
         "verge" => Some(MergeSpec {
@@ -584,11 +564,7 @@ fn merge_spec(material: &str) -> Option<MergeSpec> {
             error: 0.18,
             sloppy: true,
             tile_size: 40.0,
-            range: VisibilityRange {
-                start_margin: 0.0..0.0,
-                end_margin: 122.0..122.0,
-                use_aabb: true,
-            },
+            range: scenery_range(material)?,
             no_shadow_receiver: false,
         }),
         "undergrowth" => Some(MergeSpec {
@@ -597,11 +573,7 @@ fn merge_spec(material: &str) -> Option<MergeSpec> {
             error: 0.14,
             sloppy: true,
             tile_size: 48.0,
-            range: VisibilityRange {
-                start_margin: 0.0..0.0,
-                end_margin: 260.0..260.0,
-                use_aabb: true,
-            },
+            range: scenery_range(material)?,
             no_shadow_receiver: false,
         }),
         "trunk" => Some(MergeSpec {
@@ -610,11 +582,7 @@ fn merge_spec(material: &str) -> Option<MergeSpec> {
             error: 0.14,
             sloppy: true,
             tile_size: 56.0,
-            range: VisibilityRange {
-                start_margin: 0.0..0.0,
-                end_margin: 760.0..760.0,
-                use_aabb: true,
-            },
+            range: scenery_range(material)?,
             no_shadow_receiver: false,
         }),
         "fans_static" => Some(MergeSpec {
@@ -623,7 +591,7 @@ fn merge_spec(material: &str) -> Option<MergeSpec> {
             error: 0.04,
             sloppy: false,
             tile_size: FANS_TILE_SIZE,
-            range: VisibilityRange::abrupt(0.0, 98.0),
+            range: scenery_range(material)?,
             no_shadow_receiver: false,
         }),
         "fans_far" => Some(MergeSpec {
@@ -632,7 +600,7 @@ fn merge_spec(material: &str) -> Option<MergeSpec> {
             error: 0.0,
             sloppy: false,
             tile_size: FANS_TILE_SIZE,
-            range: VisibilityRange::abrupt(98.0, 440.0),
+            range: scenery_range(material)?,
             no_shadow_receiver: true,
         }),
         _ => None,
@@ -714,9 +682,7 @@ pub fn build_track(
     }
 
     // Match the original tree models to the authored distant variants.
-    // Also collect static spectator positions and compute the shared
-    // per-cell anchor Y so paired `fans_static` (0..98 m) and `fans_far` (98..440 m)
-    // tiles share the exact same world origin and switch atomically at 98 m.
+    // Anchor both spectator tiles at the same height so their fades line up.
     let mut distant_crowns = HashMap::new();
     let mut fans_static_positions: HashSet<(i32, i32, i32)> = HashSet::new();
     let mut fans_cell_y: HashMap<(i32, i32), (f32, u32)> = HashMap::new();
@@ -766,14 +732,12 @@ pub fn build_track(
             extension: PrepassedFoliage {},
         });
         if is_canopy {
-            foliage_registry.canopy.push(handle.clone());
+            foliage_registry.canopy.push(handle.id());
         }
         foliage_mat_cache.insert(key, handle.clone());
         Some(handle)
     };
 
-    let mut forest = Forest::default();
-    let mut models = HashMap::new();
     let mut merged_entities = 0usize;
 
     for entity in children.iter_descendants(root) {
@@ -854,82 +818,68 @@ pub fn build_track(
                 .ok()
                 .and_then(|name| distant_crowns.get(name.0.as_str()));
             let source = authored.unwrap_or(&mesh_handle.0);
-            let near =
-                hero || (!woodland && within_track_margin(pos, &track_grid, CANOPY_NEAR_END + 25.));
+            let mut start = 0.;
+            let end = if woodland { 1250. } else { 760. };
+            let mut levels = Vec::with_capacity(3);
+            if hero || (!woodland && within_track_margin(pos, &track_grid, CANOPY_NEAR_END + 25.)) {
+                start = if hero {
+                    HERO_LOD_SWITCH
+                } else {
+                    CANOPY_NEAR_END
+                };
+                levels.push((mesh_handle.0.clone(), None, 0., start));
+            }
             let mid_end = if woodland {
                 WOODLAND_NEAR_END
             } else {
                 CANOPY_MID_END
             };
-            let mid = within_track_margin(pos, &track_grid, mid_end + 25.);
-            let model = *models
-                .entry((mesh_id, fmat.id(), near, mid))
-                .or_insert_with(|| {
-                    let mut levels = Vec::with_capacity(3);
-                    if near {
-                        let distance = if hero {
-                            HERO_LOD_SWITCH
-                        } else {
-                            CANOPY_NEAR_END
-                        };
-                        levels.push(CrownLevel {
-                            mesh: mesh_handle.0.clone(),
-                            layout: None,
-                            end_squared: distance * distance,
-                        });
-                    }
-                    let mut crown = |budget| {
-                        let lod = simplified_cache
-                            .entry((source.id(), budget))
-                            .or_insert_with(|| {
-                                let mut mesh =
-                                    crate::meshes::simplify_crown(meshes.get(source)?, budget)?;
-                                let bits = mesh_layout_bits(&mesh);
-                                let _ =
-                                    mesh.compress_mesh(&crate::meshes::compact_compression_args());
-                                Some((meshes.add(mesh), bits))
-                            });
-                        lod.clone().map_or_else(
-                            || (source.clone(), None),
-                            |(mesh, bits)| (mesh, Some(bits)),
-                        )
-                    };
-                    if mid {
-                        let (mesh, layout) = if hero {
-                            (source.clone(), None)
-                        } else {
-                            crown(if woodland { 1050 } else { 450 })
-                        };
-                        levels.push(CrownLevel {
-                            mesh,
-                            layout,
-                            end_squared: mid_end * mid_end,
-                        });
-                    }
-                    let (mesh, layout) = crown(if woodland { 560 } else { 175 });
-                    let end = if woodland { 1250. } else { 760. };
-                    levels.push(CrownLevel {
-                        mesh,
-                        layout,
-                        end_squared: end * end,
+            let mut crown = |budget| {
+                let lod = simplified_cache
+                    .entry((source.id(), budget))
+                    .or_insert_with(|| {
+                        let mut mesh = crate::meshes::simplify_crown(meshes.get(source)?, budget)?;
+                        let bits = mesh_layout_bits(&mesh);
+                        let _ = mesh.compress_mesh(&crate::meshes::compact_compression_args());
+                        Some((meshes.add(mesh), bits))
                     });
-                    forest.models.push((fmat.clone(), levels));
-                    forest.models.len() - 1
-                });
-            let mut tree = commands.entity(entity);
-            tree.remove::<(MeshMaterial3d<StandardMaterial>, VisibilityRange)>()
-                .insert((MeshMaterial3d(fmat.clone()), bevy::light::NotShadowCaster));
-            freeze_bounds(
-                &mut tree,
-                cached_aabb(mesh_id, meshes, &mut aabb_cache),
-                Vec3A::ZERO,
-            );
-            forest.trees.push(Crown {
-                entity,
-                position: affine.translation,
-                model,
-                active: usize::MAX,
-            });
+                lod.clone()
+                    .map_or_else(|| (source.clone(), None), |(mesh, bits)| (mesh, Some(bits)))
+            };
+            if within_track_margin(pos, &track_grid, mid_end + 25.) {
+                let mid = if hero {
+                    (source.clone(), None)
+                } else {
+                    crown(if woodland { 1050 } else { 450 })
+                };
+                levels.push((mid.0, mid.1, start, mid_end));
+                start = mid_end;
+            }
+            let far = crown(if woodland { 560 } else { 175 });
+            levels.push((far.0, far.1, start, end));
+            for (index, (handle, layout, from, to)) in levels.into_iter().enumerate() {
+                let mut tree = if index == 0 {
+                    let mut current = commands.entity(entity);
+                    current.remove::<MeshMaterial3d<StandardMaterial>>();
+                    current
+                } else {
+                    commands.spawn((ChildOf(entity), Transform::IDENTITY))
+                };
+                let aabb = cached_aabb(handle.id(), meshes, &mut aabb_cache);
+                tree.insert((
+                    Mesh3d(handle),
+                    MeshMaterial3d(fmat.clone()),
+                    bevy::light::NotShadowCaster,
+                    crown_range(from, to),
+                ));
+                if woodland {
+                    tree.insert(bevy::light::NotShadowReceiver);
+                }
+                if let Some(bits) = layout {
+                    tree.insert(CompressedScenery(bits));
+                }
+                freeze_bounds(&mut tree, aabb, Vec3A::ZERO);
+            }
             continue;
         }
 
@@ -1032,15 +982,30 @@ pub fn build_track(
     }
 
     let mut spawned_tiles = 0usize;
-    commands.entity(root).insert(forest);
     let mut tile_verts = 0usize;
     for (_, bucket) in tile_buckets {
-        for chunk in bucket.chunks {
+        for mut chunk in bucket.chunks {
             if chunk.is_empty() {
                 continue;
             }
             tile_verts += chunk.positions.len();
             let bits = layout_bits(chunk.uvs.is_some(), chunk.colors.is_some(), false);
+            // Bevy's fade shader measures distance to the transform. Centre
+            // the tile in 3D before compression, including on steep hills.
+            // Paired crowd meshes must keep their common seating pivot.
+            let mut pivot = bucket.origin;
+            if !matches!(bucket.material_name, "fans_static" | "fans_far") {
+                let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+                for &p in &chunk.positions {
+                    min = min.min(Vec3::from(p));
+                    max = max.max(Vec3::from(p));
+                }
+                let center = (min + max) * 0.5;
+                for p in &mut chunk.positions {
+                    *p = (Vec3::from(*p) - center).to_array();
+                }
+                pivot += center;
+            }
             let mesh = chunk.into_mesh();
             let aabb = mesh.get_aabb();
             let mut tile = commands.spawn((
@@ -1048,7 +1013,7 @@ pub fn build_track(
                 CompressedScenery(bits),
                 GltfMaterialName(bucket.material_name.to_owned()),
                 Mesh3d(meshes.add(mesh)),
-                Transform::from_translation(bucket.origin),
+                Transform::from_translation(pivot),
                 bevy::light::NotShadowCaster,
                 bucket.range.clone(),
             ));
@@ -1100,76 +1065,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crowns_switch_without_gaps_and_reappear_after_camera_cuts() {
-        let mut app = App::new();
-        app.add_systems(Update, select_crowns);
-        let mut meshes = Assets::<Mesh>::default();
-        let near = meshes.add(Cuboid::default());
-        let far = meshes.add(Cuboid::default());
-        let tree = app
-            .world_mut()
-            .spawn((Mesh3d(near.clone()), Visibility::Inherited))
-            .id();
-        app.world_mut().spawn(Forest {
-            trees: vec![Crown {
-                entity: tree,
-                position: Vec3A::ZERO,
-                model: 0,
-                active: usize::MAX,
-            }],
-            models: vec![(
-                Handle::default(),
-                vec![
-                    CrownLevel {
-                        mesh: near.clone(),
-                        end_squared: 100.,
-                        layout: None,
-                    },
-                    CrownLevel {
-                        mesh: far.clone(),
-                        end_squared: 400.,
-                        layout: None,
-                    },
-                ],
-            )],
-        });
-        let view = app
-            .world_mut()
-            .spawn((
-                Camera3d::default(),
-                Camera::default(),
-                GlobalTransform::from_xyz(10., 0., 0.),
-            ))
-            .id();
-        let mirror = app
-            .world_mut()
-            .spawn((
-                Camera3d::default(),
-                Camera::default(),
-                GlobalTransform::IDENTITY,
-            ))
-            .id();
-        app.update();
-        assert_eq!(app.world().get::<Mesh3d>(tree).unwrap().0, near);
-        app.world_mut().get_mut::<Camera>(mirror).unwrap().is_active = false;
-        app.update();
-        assert_eq!(app.world().get::<Mesh3d>(tree).unwrap().0, far);
-        app.world_mut()
-            .entity_mut(view)
-            .insert(GlobalTransform::from_xyz(20., 0., 0.));
-        app.update();
-        assert_eq!(
-            app.world().get::<Visibility>(tree),
-            Some(&Visibility::Hidden)
-        );
-        app.world_mut()
-            .entity_mut(view)
-            .insert(GlobalTransform::IDENTITY);
-        app.update();
-        assert_eq!(
-            app.world().get::<Visibility>(tree),
-            Some(&Visibility::Inherited)
-        );
-        assert_eq!(app.world().get::<Mesh3d>(tree).unwrap().0, near);
+    fn crown_levels_overlap_across_every_switch() {
+        for switch in [
+            HERO_LOD_SWITCH,
+            CANOPY_NEAR_END,
+            CANOPY_MID_END,
+            WOODLAND_NEAR_END,
+        ] {
+            let near = crown_range(0., switch);
+            let far = crown_range(switch, 760.);
+            assert!(!near.use_aabb && !far.use_aabb);
+            assert_eq!(near.end_margin, far.start_margin);
+            assert!(near.end_margin.contains(&switch));
+            assert!(near.is_visible_at_all(switch) && far.is_visible_at_all(switch));
+        }
     }
 }

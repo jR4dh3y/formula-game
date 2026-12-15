@@ -26,16 +26,25 @@ ASSETS = (
 )
 
 
+MANIFEST_SHA256 = {
+    "fern_02": "a3e43a1dad9a175defdc5816daed6ab1192d4dcd4c8f8a5becd44e63616ba0b3",
+    "fir_tree_01": "54bab67d466adc9dd2cef2ba69c4d0f1afab843a4faac68fd3d0f373cb08bcff",
+    "grass_medium_01": "01d57da17d6f29a175593c9ea2c3b16797ff94bb6c05c789daf4437d681f86a5",
+    "grass_medium_02": "c2ff47378c9cd2c86e54176d79fea6a7f586447212e2961e19af112a8df2cd75",
+    "shrub_02": "5b9ad5b93dddf1b439ab55c911fa33d365ce83e2b98308e67e257d3dfb74a9fa",
+    "tree_small_02": "e9f8de7e9aa66602ad559c0786e8bc05ea8ee60ab692f5dfb8e8a554d8c8911a"
+}
+
+
 def fetch(item):
     path, url, digest = item
     if not url.startswith(("https://dl.polyhaven.org/", "https://api.polyhaven.com/")):
         raise ValueError(url)
 
     def valid(file):
-        if digest is None:
-            return True
+        algorithm = "sha256" if len(digest) == 64 else "md5"
         with file.open("rb") as f:
-            return hashlib.file_digest(f, "md5").hexdigest() == digest
+            return hashlib.file_digest(f, algorithm).hexdigest() == digest
 
     if path.exists() and valid(path):
         return
@@ -64,7 +73,7 @@ def download(root):
     files = []
     for name in ASSETS:
         manifest = root / (name + ".json")
-        fetch((manifest, "https://api.polyhaven.com/files/" + name, None))
+        fetch((manifest, "https://api.polyhaven.com/files/" + name, MANIFEST_SHA256[name]))
         gltf = json.loads(manifest.read_text())["gltf"]["1k"]["gltf"]
         for key, entry in {name + ".gltf": gltf, **gltf["include"]}.items():
             path = root / key

@@ -24,6 +24,8 @@ pub struct Preferences {
     pub ai_power: f64,
     #[serde(default = "classic_ai")]
     pub ai_style: racecraft_sim::AiStyle,
+    #[serde(default)]
+    pub engine_only: bool,
     pub camera: Mode,
     pub views: BTreeMap<String, Tuning>,
     #[serde(default)]
@@ -63,6 +65,7 @@ impl Preferences {
             racing_line: options.assist_level > 0.,
             ai_power: options.ai_power,
             ai_style: options.ai_style,
+            engine_only: options.engine_only,
             camera: options.camera,
             views: racecraft_sim::CarSpec::ERAS
                 .iter()
@@ -207,6 +210,7 @@ impl Store {
         if options.ai_power_explicit {
             prefs.ai_power = options.ai_power;
         }
+        prefs.engine_only |= options.engine_only;
         if options.ai_style_explicit {
             prefs.ai_style = options.ai_style;
         }
@@ -219,6 +223,12 @@ impl Store {
         if options.graphics_explicit {
             prefs.graphics = options.graphics;
             prefs.video = None;
+        }
+        if let Some(shadow_distance) = options.shadow_distance {
+            prefs.video = Some(crate::graphics::Video {
+                shadow_distance,
+                ..prefs.video()
+            });
         }
         if !options.vsync {
             prefs.vsync = false;
@@ -264,6 +274,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shadow_override_preserves_the_rest_of_the_preset() {
+        let parse = |args: &[&str]| Options::parse(args.iter().map(|arg| (*arg).to_owned()));
+        let options = parse(&[
+            "--shadow-distance",
+            "600",
+            "--graphics",
+            "high",
+            "--benchmark",
+            "out",
+        ])
+        .unwrap();
+        let mut high = crate::graphics::Quality::High.video();
+        high.shadow_distance = 600.;
+        assert_eq!(Store::load(&options).1.video(), high);
+        for distance in ["29", "601", "NaN", "inf"] {
+            assert!(parse(&["--shadow-distance", distance]).is_err());
+        }
+    }
+
     #[test]
     fn migrate_stock_shadows_without_overwriting_custom_range() {
         use crate::graphics::Quality::*;
@@ -365,6 +395,7 @@ mod tests {
         prefs.team = "ferrari".into();
         prefs.driver = "leclerc".into();
         prefs.corner_braking = 0.35;
+        prefs.engine_only = true;
         prefs.aids.automatic_gears = false;
         prefs.views.get_mut("gen22").unwrap().cockpit.height = 1.12;
         prefs.audio.engine = crate::audio::EngineChoice::V12;

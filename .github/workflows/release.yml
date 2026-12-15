@@ -15,7 +15,7 @@ permissions:
 
 env:
   ASSET_ARCHIVE_URL: ${{ vars.SPA_GEN26_ARCHIVE_URL }}
-  ASSET_ARCHIVE_SHA256: ${{ vars.SPA_GEN26_ARCHIVE_SHA256 }}
+  ASSET_ARCHIVE_SHA256: '22a4982c7ec5050f6b0542faddd81e43f8e84af2a6d6d83b369408a003a1c315'
 
 jobs:
   build-linux:

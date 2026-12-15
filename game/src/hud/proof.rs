@@ -141,12 +141,10 @@ fn fixture(
     }
     if matches!(proof.frame, 36 | 48) {
         let car = &mut session.race.entrants[player].car;
-        if let Some(spec) = car.spec.hybrid.as_ref() {
+        if car.spec.hybrid.is_some() {
             car.battery.mode = if proof.frame == 36 {
-                car.battery.bonus = spec.overtake_energy * 0.62;
                 racecraft_sim::hybrid::DeployMode::Overtake
             } else {
-                car.battery.bonus = 0.;
                 car.drs.available = false;
                 racecraft_sim::hybrid::DeployMode::Boost
             };

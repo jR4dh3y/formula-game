@@ -274,6 +274,8 @@ pub(super) struct Preview {
     pub(super) ids: Option<[egui::TextureId; 2]>,
     pub(super) live: usize,
     pub(super) aspect: f32,
+    pub(super) frozen_aspect: f32,
+    pub(super) live_aspect: f32,
     pub(super) baseline: Option<Video>,
     row: usize,
     previous_quality: Quality,
@@ -288,6 +290,8 @@ impl Default for Preview {
             ids: None,
             live: 0,
             aspect: 16. / 9.,
+            frozen_aspect: 16. / 9.,
+            live_aspect: 16. / 9.,
             baseline: None,
             row: 1,
             previous_quality: Quality::default(),
@@ -415,7 +419,16 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
         .center
         .clamp(egui::pos2(half, half), egui::pos2(1. - half, 1. - half));
     let uv = egui::Rect::from_center_size(p.center, egui::Vec2::splat(2. * half));
-    painter.image(ids[p.live], rect, uv, Color32::WHITE);
+    // The camera keeps a vertical FOV. Crop the wider view around its
+    // optical centre so the split shows the same rays after a resize.
+    let crop = |aspect: f32| {
+        let x = |u: f32| 0.5 + (u - 0.5) * p.aspect / aspect;
+        egui::Rect::from_min_max(
+            egui::pos2(x(uv.min.x), uv.min.y),
+            egui::pos2(x(uv.max.x), uv.max.y),
+        )
+    };
+    painter.image(ids[p.live], rect, crop(p.live_aspect), Color32::WHITE);
     let row = &ROWS[p.row];
     let badge = |anchor, align, text: &str| {
         let galley =
@@ -428,9 +441,12 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
         let x = rect.left() + rect.width() * p.split;
         let mut left = rect;
         left.max.x = x;
-        painter
-            .with_clip_rect(left)
-            .image(ids[1 - p.live], rect, uv, Color32::WHITE);
+        painter.with_clip_rect(left).image(
+            ids[1 - p.live],
+            rect,
+            crop(p.frozen_aspect),
+            Color32::WHITE,
+        );
         painter.vline(x, rect.y_range(), egui::Stroke::new(2., Color32::WHITE));
         badge(
             egui::pos2(x, rect.center().y),
