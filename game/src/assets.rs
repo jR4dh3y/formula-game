@@ -192,7 +192,9 @@ fn cockpit_suit(source: &Mesh) -> Option<Mesh> {
     };
     let indices: Vec<_> = source.indices()?.iter().map(|i| i as u32).collect();
     let visible: Vec<_> = indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|tri| {
             !tri.iter().any(|i| {
                 let [x, y, z] = points[*i as usize];

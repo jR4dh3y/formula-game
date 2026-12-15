@@ -307,7 +307,7 @@ impl ShadowChunk {
             self.positions.push(wp.to_array());
             self.normals.push(wn.to_array());
         }
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             if flip {
                 self.indices
                     .extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
@@ -397,7 +397,7 @@ impl SceneryTile {
             }
         }
         self.indices.reserve(geo.indices.len());
-        for tri in geo.indices.chunks_exact(3) {
+        for tri in geo.indices.as_chunks::<3>().0 {
             if flip {
                 self.indices
                     .extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);

@@ -81,6 +81,11 @@ fn prepare(
     // Keep the frozen frame and its live counterpart at the same resolution
     // until Undo or a row change ends this comparison.
     if enabled && menu.preview.baseline.is_some() && targets.images.is_some() {
+        if size.min_element() > 0 {
+            let p = &mut menu.preview;
+            p.live_aspect = size.x as f32 / size.y as f32;
+            p.aspect = p.live_aspect.min(p.frozen_aspect);
+        }
         size = targets.size;
     }
     if size != targets.size {
@@ -103,6 +108,8 @@ fn prepare(
                     .map(|h| textures.add_image(EguiTextureHandle::Strong(h))),
             );
             menu.preview.aspect = size.x as f32 / size.y as f32;
+            menu.preview.frozen_aspect = menu.preview.aspect;
+            menu.preview.live_aspect = menu.preview.aspect;
             targets.images = Some(pair);
         }
     }
@@ -216,6 +223,10 @@ mod tests {
             .set_physical_resolution(640, 480);
         app.update();
         assert_eq!(active(&app), Some(second));
+        let preview = &app.world().resource::<Frontend>().preview;
+        assert_eq!(preview.frozen_aspect, 16. / 9.);
+        assert_eq!(preview.live_aspect, 4. / 3.);
+        assert_eq!(preview.aspect, 4. / 3.);
         assert_eq!(
             app.world().resource::<Frontend>().preview.baseline,
             Some(baseline)

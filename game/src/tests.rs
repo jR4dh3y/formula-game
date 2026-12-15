@@ -1078,17 +1078,15 @@ fn probe_assertions(
             assert_eq!(bodies.iter().count(), session.race.entrants.len());
             if !session.rig.driver_poses.is_empty() {
                 // Opponents can use different teams and driver morph layouts.
-                let player = drivers
+                let player: Vec<_> = drivers
                     .iter()
-                    .filter(|(driver, _)| driver.0 == session.player);
-                assert_eq!(
-                    drivers
-                        .iter()
-                        .filter(|(driver, _)| driver.0 == session.player)
-                        .count(),
-                    2
-                );
-                assert_eq!(paddles.iter().count(), 2);
+                    .filter(|(driver, _)| driver.0 == session.player)
+                    .collect();
+                assert_eq!(player.len(), 2);
+                // GEN26 has no separate hinged paddle nodes.
+                let rig = &session.rig.paddles;
+                let expected = usize::from(rig.up_angle != 0.) + usize::from(rig.down_angle != 0.);
+                assert_eq!(paddles.iter().count(), expected);
                 for (_, weights) in player {
                     assert_eq!(
                         weights.weights().len(),

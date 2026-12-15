@@ -498,7 +498,12 @@ fn preserve_mask_coverage(image: &mut Image, cutoff: f32) {
     let (mut w, mut h) = (desc.size.width as usize, desc.size.height as usize);
     let Some(data) = &mut image.data else { return };
     let (base, mut rest) = data.split_at_mut(w * h * 4);
-    let covered = base.chunks_exact(4).filter(|p| p[3] >= threshold).count();
+    let covered = base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] >= threshold)
+        .count();
     if covered == 0 || covered == w * h {
         return;
     }
@@ -510,7 +515,7 @@ fn preserve_mask_coverage(image: &mut Image, cutoff: f32) {
         rest = tail;
         let target = (fraction * (w * h) as f64).round() as usize;
         let mut histogram = [0usize; 256];
-        for pixel in level.chunks_exact(4) {
+        for pixel in level.as_chunks::<4>().0 {
             histogram[pixel[3] as usize] += 1;
         }
         let mut count = 0;
@@ -523,7 +528,7 @@ fn preserve_mask_coverage(image: &mut Image, cutoff: f32) {
             .unwrap();
         if best != threshold {
             let gain = (threshold as f32 / best as f32).clamp(0.5, 2.);
-            for pixel in level.chunks_exact_mut(4) {
+            for pixel in level.as_chunks_mut::<4>().0 {
                 pixel[3] = (pixel[3] as f32 * gain).round() as u8;
             }
         }

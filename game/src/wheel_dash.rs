@@ -434,7 +434,7 @@ fn single_decal_layer(mut mesh: Mesh) -> Option<Mesh> {
     };
     let indices = mesh.indices()?.iter().map(|i| i as u32).collect::<Vec<_>>();
     let mut kept = Vec::with_capacity(indices.len());
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         if triangle.iter().any(|&i| uv[i as usize][1] < 0.) {
             kept.extend_from_slice(triangle);
         }

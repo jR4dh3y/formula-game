@@ -722,7 +722,11 @@ mod tests {
                 .sum::<u32>()
         };
         assert!(column(73) > 2 * column(128) && column(182) > 2 * column(128));
-        assert!(data.chunks_exact(4).all(|pixel| pixel[..3] == [0; 3]));
+        assert!(data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[..3] == [0; 3]));
     }
 
     #[test]
