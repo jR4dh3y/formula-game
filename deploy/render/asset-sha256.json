@@ -1,5 +1,6 @@
 {
   "tracks/spa/track.json": "5585f44986d2d760e4a2d7225a0a16b9d6e4167db6e46e231f3ba9128386d1ae",
   "tracks/spa/collision.bin": "9c735eff2ac50c40a764c98617f4ce3f94b724b68c13a8ae3a8a4e3b9dd0741e",
-  "cars/rb6/car.json": "335bc2b44b9e480cfa022951de82d292dda169a780d6f4a4aa5bbef2e9c7aad0"
+  "cars/gen26/car.json": "540b34befe1cde244df46211924e865df5f254d282660f5cd579923cfbdd57f8",
+  "cars/gen26/teams.json": "84fe890be3c11db6a64bb3568753f384383b3dddc1bb7cde94ae9b7a829049c0"
 }

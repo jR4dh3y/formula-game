@@ -18,7 +18,7 @@ use bevy::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Weather {
     #[default]
@@ -65,6 +65,9 @@ impl std::str::FromStr for Weather {
 #[derive(Component)]
 pub(crate) struct Sun;
 
+#[derive(Component)]
+pub(crate) struct ProbeWarmup;
+
 #[derive(Resource)]
 pub(crate) struct Skies {
     visible: [[Handle<Image>; 3]; 2],
@@ -75,6 +78,8 @@ pub(crate) struct Skies {
 #[derive(Resource)]
 pub(crate) struct Storm {
     selected: Option<(Weather, usize, Vec3, bool, Option<usize>)>,
+    pub(crate) env_cache:
+        std::collections::HashMap<AssetId<Image>, bevy::light::EnvironmentMapLight>,
     elapsed: f32,
     next_strike: f32,
     flash: f32,
@@ -86,6 +91,7 @@ impl Default for Storm {
     fn default() -> Self {
         Self {
             selected: None,
+            env_cache: std::collections::HashMap::new(),
             elapsed: 0.,
             next_strike: 8.,
             flash: 0.,
@@ -143,7 +149,12 @@ fn spa_probe(sky: &Image, grid: &Image) -> Image {
     let pixels = probe.data.as_mut().unwrap();
     let mask = grid.data.as_ref().unwrap();
     assert_eq!(pixels.len(), mask.len());
-    for (pixel, surface) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    for (pixel, surface) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<4>().0)
+    {
         if surface[3] != 0 {
             pixel.copy_from_slice(surface);
         }
@@ -209,6 +220,7 @@ pub fn setup(commands: &mut Commands, images: &mut Assets<Image>, sun: Vec3) {
         bevy::camera::visibility::RenderLayers::from_layers(&[
             0,
             crate::assets::PLAYER_SHADOW_LAYER,
+            crate::assets::TRACK_SHADOW_LAYER,
         ]),
     ));
     commands.spawn((
@@ -284,27 +296,50 @@ pub fn update(
         // The pinned clear panorama's sun azimuth is 0.6289321 radians.
         // Rotate both the visible sky and its reflection map with the track sun.
         let rotation = Quat::from_rotation_y((-direction.x).atan2(-direction.z) - 0.628_932_1);
+        let intensity = weather.brightness()
+            * if frontend.video.cinematic_lighting {
+                1.08
+            } else {
+                1.
+            };
+        let source = probe.map_or(&handle, |region| &skies.spa[index][region]);
+        let cached = storm.env_cache.get(&source.id()).cloned();
+        // Filter the other Spa region during loading too. Separate targets
+        // keep switching regions from overwriting the cached reflections.
+        if let Some(region) = probe {
+            let other = &skies.spa[index][1 - region];
+            if !storm.env_cache.contains_key(&other.id()) && !session.ready {
+                commands.spawn((
+                    ProbeWarmup,
+                    GeneratedEnvironmentMapLight {
+                        environment_map: other.clone(),
+                        ..default()
+                    },
+                ));
+            }
+        }
         for (entity, mut skybox, _, _) in &mut cameras {
             skybox.image = Some(handle.clone());
             skybox.rotation = rotation;
-            commands
-                .entity(entity)
-                .insert(GeneratedEnvironmentMapLight {
-                    environment_map: if let Some(region) = probe {
-                        skies.spa[index][region].clone()
-                    } else {
-                        handle.clone()
-                    },
-                    // Restore skylight lost to the clipped highlights of the LDR panorama.
-                    intensity: weather.brightness()
-                        * if frontend.video.cinematic_lighting {
-                            1.08
-                        } else {
-                            1.
-                        },
-                    rotation,
-                    ..default()
-                });
+            if let Some(mut env) = cached.clone() {
+                env.intensity = intensity;
+                env.rotation = rotation;
+                commands
+                    .entity(entity)
+                    .remove::<GeneratedEnvironmentMapLight>()
+                    .insert(env);
+            } else {
+                commands
+                    .entity(entity)
+                    .remove::<bevy::light::EnvironmentMapLight>()
+                    .insert(GeneratedEnvironmentMapLight {
+                        environment_map: source.clone(),
+                        // Restore skylight lost to the clipped highlights of the LDR panorama.
+                        intensity,
+                        rotation,
+                        ..default()
+                    });
+            }
         }
     }
     storm.tick(

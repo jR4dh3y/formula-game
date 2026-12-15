@@ -142,10 +142,10 @@ fn unpack(executable: &Path, destination: &Path) -> io::Result<()> {
         "assets/tracks/spa/track.json",
         "assets/tracks/spa/collision.bin",
         "assets/tracks/spa/visual.glb",
-        "assets/cars/rb6/car.json",
-        "assets/cars/rb6/car.glb",
-        "assets/cars/gen22/car.json",
-        "assets/cars/gen22/car.glb",
+        "assets/cars/gen26/car.json",
+        "assets/cars/gen26/car.glb",
+        "assets/cars/gen26/car_lod1.glb",
+        "assets/cars/gen26/teams.json",
     ] {
         if !destination.join(file).is_file() {
             return Err(invalid("A required game file is missing"));

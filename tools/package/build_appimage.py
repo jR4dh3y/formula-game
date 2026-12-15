@@ -6,7 +6,7 @@ Python, curl, tar/zstd and mksquashfs. Players need none of these tools.
 Official Arch package signatures and the pinned runtime digest are verified.
 """
 import argparse
-from drift_assets import copy_drift_assets
+from private_assets import refuse_private, standard_tracks
 import hashlib
 import json
 import os
@@ -110,37 +110,26 @@ def needed(path):
     return re.findall(r"\(NEEDED\).*\[(.*?)\]", run("readelf", "-d", str(path)))
 
 
-def validate_gen22_assets(directory):
+def validate_gen26_assets(directory):
     """Reject incomplete car and roster files before packaging them."""
     for name in ("car.glb", "car_lod1.glb", "car.json", "teams.json"):
         path = directory / name
         if not path.is_file():
-            raise RuntimeError(f"Missing GEN22 asset: {path}")
+            raise RuntimeError(f"Missing GEN26 asset: {path}")
     roster = json.loads((directory / "teams.json").read_text())
     if not roster["teams"]:
-        raise RuntimeError("GEN22 roster must not be empty")
-    lods = ["", "lod1"]
-    if (directory / "car_lod2.glb").is_file():
-        lods.append("lod2")
-    for lod in lods:
-        for compound in ("soft", "medium", "hard"):
-            path = directory / "tyres" / lod / (compound + ".png")
-            if not path.is_file():
-                raise RuntimeError(f"Missing GEN22 asset: {path}")
+        raise RuntimeError("GEN26 roster must not be empty")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exp", action="store_true", help="build with experimental circuits enabled")
-    args = parser.parse_args()
+    parser.parse_args()
     assets = Path(os.environ.get("F1_PACKAGE_ASSETS", str(ROOT / "assets"))).resolve()
-    validate_gen22_assets(assets / "cars/gen22")
-    tracks = ["spa", "silverstone", "bahrain", "cota"] if args.exp else ["spa"]
+    validate_gen26_assets(assets / "cars/gen26")
+    tracks = standard_tracks(assets)
     CACHE.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(exist_ok=True)
     build = ["cargo", "build", "--release", "--locked", "-p", "f1-the-game"]
-    if args.exp:
-        build += ["--features", "exp"]
     subprocess.run(build, cwd=ROOT, check=True)
     if APP.exists():
         shutil.rmtree(APP)
@@ -155,26 +144,18 @@ def main():
         ("tracks", tracks, ["track.json", "collision.bin", "visual.glb"]),
     ]:
         for item in ids:
+            refuse_private(assets / category / item)
             destination = APP / "usr/share/f1-racecraft/assets" / category / item
             destination.mkdir(parents=True)
             for filename in files:
                 shutil.copy2(assets / category / item / filename, destination / filename)
 
-    if copy_drift_assets(assets, APP / "usr/share/f1-racecraft/assets"):
-        tracks.append("driftpark")
-
     shutil.copy2(ROOT / "README.md", APP / "usr/share/licenses/f1-racecraft/ASSET-CREDITS.md")
 
-    # Include installed artwork with the car that uses it.
-    for car in ["gen22", "rb6", "gen26"]:
-        # The 2026 car is optional: the menu only offers installed cars.
-        if car == "gen26" and not (assets / "cars" / car).is_dir():
-            continue
-        shutil.copytree(assets / "cars" / car,
-                        APP / "usr/share/f1-racecraft/assets/cars" / car)
-        if car == "gen26":
-            shutil.copy2(ROOT / "tools/car/gen26_teams.json",
-                         APP / "usr/share/licenses/f1-racecraft/GEN26-ATTRIBUTION.json")
+    refuse_private(assets / "cars/gen26")
+    shutil.copytree(assets / "cars/gen26", APP / "usr/share/f1-racecraft/assets/cars/gen26")
+    shutil.copy2(ROOT / "tools/car/gen26_teams.json",
+                 APP / "usr/share/licenses/f1-racecraft/GEN26-ATTRIBUTION.json")
 
     # Only generic x86-64 official packages are used. The build host's CachyOS
     # AVX2/v3-optimized libraries must not impose that CPU requirement on players.
@@ -227,7 +208,7 @@ def main():
     shutil.copy2(ROOT / "game/fonts/OFL.txt", licenses / "f1-racecraft/FONT-OFL.txt")
     shutil.copy2(ROOT / "game/audio/reference/CREDITS.md", licenses / "f1-racecraft/AUDIO-CREDITS.md")
     shutil.copy2(ROOT / "tools/package/README.md", APP / "README.txt")
-    (APP / "BUILD.json").write_text(json.dumps({"experimental": args.exp, "tracks": tracks}, indent=2))
+    (APP / "BUILD.json").write_text(json.dumps({"experimental": False, "tracks": tracks}, indent=2))
     manifest = {name: meta for name, (_, meta) in sorted(PACKAGES.items())}
     (APP / "SYSTEM-PACKAGES.json").write_text(json.dumps(manifest, indent=2))
     # Include Rust dependency licensing/source metadata and available license texts.
@@ -252,8 +233,7 @@ def main():
         raise RuntimeError("Runtime checksum mismatch")
     squash = WORK / "payload.squashfs"
     subprocess.run(["mksquashfs", str(APP), str(squash), "-noappend", "-comp", "zstd", "-Xcompression-level", "15", "-processors", "3", "-all-root"], check=True)
-    suffix = "-exp" if args.exp else ""
-    output = DIST / f"F1-Racecraft-{VERSION}{suffix}-linux-x86_64.AppImage"
+    output = DIST / f"F1-Racecraft-{VERSION}-linux-x86_64.AppImage"
     # Automatic no-FUSE fallback, even when this game grows beyond 350 MiB.
     data = runtime.read_bytes().replace(b"URUNTIME_EXTRACT=3", b"URUNTIME_EXTRACT=2")
     with output.open("wb") as target:

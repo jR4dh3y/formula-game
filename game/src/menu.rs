@@ -232,6 +232,7 @@ impl Frontend {
         let mut draft = options.clone();
         draft.ai_power = prefs.ai_power;
         draft.ai_style = prefs.ai_style;
+        draft.engine_only = prefs.engine_only;
         draft.camera = prefs.camera;
         draft.weather = prefs.weather;
         let teams = crate::teams::Teams::load(&options.assets).unwrap_or_default();
@@ -359,6 +360,7 @@ pub fn apply(
         racing_line: frontend.show_racing_line,
         ai_power: frontend.draft.ai_power,
         ai_style: frontend.draft.ai_style,
+        engine_only: frontend.draft.engine_only,
         camera: frontend.draft.camera,
         views: frontend.views.clone(),
         graphics: frontend.graphics,
@@ -2128,35 +2130,45 @@ fn camera_panel(ui: &mut egui::Ui, selected: &mut Mode, session: &mut Session) {
 }
 
 fn energy_page(ui: &mut egui::Ui, frontend: &mut Frontend, online: bool) {
+    if !online && frontend.draft.car == "gen26" {
+        ui.checkbox(
+            &mut frontend.draft.engine_only,
+            "Engine only • next offline race",
+        );
+        if frontend.draft.engine_only {
+            ui.label("All cars use a 740 kW engine and keep active aero. Battery and ERS controls are off.");
+            return;
+        }
+    }
     let aids = &mut frontend.aids;
     ui.checkbox(&mut aids.auto_drs, "Auto overtake on acceleration");
     if !online {
-        ui.checkbox(&mut aids.drs_anywhere, "Overtake anywhere (once per lap)")
-            .on_hover_text("In zones, stay within one second at detection from lap 2.");
+        ui.checkbox(&mut aids.drs_anywhere, "Overtake anywhere")
+            .on_hover_text("Bypass the one-second detection rule. Energy limits still apply.");
     } else {
-        ui.add_enabled(false, egui::Button::new("Overtake zones set by host"));
+        ui.add_enabled(false, egui::Button::new("Overtake rules set by host"));
     }
     ui.add_space(10.);
     for (mode, key, hint) in [
         (
             racecraft_sim::hybrid::DeployMode::Normal,
             "Auto",
-            "Balances power and charge.",
+            "Regen on braking. CLIP trades drive for charge.",
         ),
         (
             racecraft_sim::hybrid::DeployMode::Boost,
             "F / B",
-            "Adds power. Brake to stop.",
+            "Uses stored charge. Brake to stop.",
         ),
         (
             racecraft_sim::hybrid::DeployMode::Overtake,
             "F / B",
-            "Adds power in an unlocked zone.",
+            "Higher speed limit after detection.",
         ),
         (
             racecraft_sim::hybrid::DeployMode::Harvest,
             "H / D-pad down",
-            "Recharges until full.",
+            "Recharges until full or lap limit.",
         ),
     ] {
         hud::energy_example(ui, mode, key, hint);
