@@ -33,3 +33,39 @@ Run isolated livery helper tests without a running PhotoCraft instance:
 
 ## Publishing liveries
 Liveries are not stored in git. Run `python tools/livery/pack_liveries.py --assets assets` to build a reproducible ZIP, publish it as a GitHub pre-release named `liveries-<first 16 hex of sha256>`, and pin `LIVERY_ARCHIVE_URL` / `LIVERY_ARCHIVE_SHA256` in `.github/workflows/release.yml`. CI overlays it on the base assets with `tools/package/overlay_assets.py`, replacing each team folder.
+
+## Roster artwork for the 2026 season
+
+Use the [official team profiles](https://www.formula1.com/en/teams) as side-view references. The generated paint uses the installed car meshes and artwork. The official images are reference material only.
+
+Run from the repository root with NumPy, OpenCV, Pillow and DejaVu Sans Bold Oblique installed. The GEN22 reference directory must contain the matching 4096² position and halo maps described above. The source models and attribution for the decal sheets are listed in [gen26_teams.json](../car/gen26_teams.json).
+
+```sh
+python tools/livery/grid.py /path/to/livery/ref /tmp/gen22-grid
+python tools/livery/gen26.py assets /tmp/gen26-grid
+```
+
+Merge each output into the corresponding `assets/cars/<era>/liveries/` directory. Keep the existing team files. The GEN22 script writes driver-specific main bodies at three resolutions for nine teams. Ferrari and Cadillac retain their hand-authored artwork. Use repeated `--team ID` arguments to limit a GEN22 rebuild.
+
+GEN26 overrides match material names without Blender's numeric suffix. A driver file takes precedence over a team file. Alpine and Racing Bulls use substitute RB22 paint while their own chassis are absent. Haas and Williams have no separate number sheet in these models. The GEN22 add-on packer only packages GEN22. Retain the separate GEN26 directory when preparing a build.
+
+Run the Vulkan review with `F1_TEST_ASSETS="$PWD/assets" F1_TEST_OUTPUT=/tmp/review F1_TEST_CAR=gen26 F1_TEST_TEAM=racingbulls cargo test -p f1-the-game --bin f1-the-game rendered_car_review -- --ignored --nocapture`. Check side views for wrapped decals, both driver numbers and legible lettering.
+
+## Rebuild the detailed GEN22 grid
+
+The shared 2022 chassis follows the installed roster. To use transparent
+team logo exports, keep them under `raw/gen22/marks/<team>/` with the
+PNG names in `grid.py`. Audi and Racing Bulls use the original folder
+names `alfaromeo` and `alphatauri`. The manual input is an untouched
+livery tree containing the original Ferrari and Cadillac driver body maps.
+Keep it separate from the output to avoid painting repeatedly over decals.
+
+```sh
+python tools/livery/grid.py ~/livery-projects/_base/livery/ref raw/gen22/detail \
+    --marks raw/gen22/marks --manual raw/gen22/pre-detail
+```
+
+Review the generated driver maps before copying the contents of
+`raw/gen22/detail/` into `assets/cars/gen22/liveries/`. Only driver
+body textures are generated, at 4096, 2048 and 1024 pixels. Without
+`--marks`, the converter samples the installed GEN26 atlases as before.

@@ -16,7 +16,7 @@ pub mod race;
 pub mod rng;
 pub mod track;
 
-pub use ai::{AiDriver, DriverProfile, Intent};
+pub use ai::{AiDriver, AiStyle, DriverProfile, Intent};
 pub use car::spec::{CarGeometry, CarSpec, Compound, Setup, WheelSpec};
 pub use car::{AeroInfluence, Assists, Car, CarInput};
 pub use race::{Driver, Entrant, EntrantConfig, Phase, Race, RaceEvent, Timing, PHYSICS_RATE};

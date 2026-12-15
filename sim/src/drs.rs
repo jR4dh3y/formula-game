@@ -62,8 +62,7 @@ struct Rules {
     exit: f64,
 }
 
-/// The circuit's longest straights as DRS zones, in lap order. 2026 cars
-/// earn overtake mode in the same places.
+/// Inferred DRS zones, also used where no official Overtake data exists.
 pub fn zones(track: &Track) -> Vec<Zone> {
     find(
         track,
@@ -187,9 +186,29 @@ fn ends_in_braking(track: &Track, end: f64) -> bool {
 pub struct Tracker {
     eligible: Vec<bool>,
     last_s: Option<f64>,
+    pub(crate) detection_time: Option<f64>,
+    pub(crate) pending: bool,
+    pub(crate) active: bool,
 }
 
 impl Tracker {
+    /// Belgian GP 2026. Time the actual crossing, independent of grid order.
+    pub(crate) fn spa_crossing(&mut self, s: f64, time: f64, dt: f64) {
+        let Some(last) = self.last_s.replace(s) else {
+            return;
+        };
+        let moved = s - last;
+        if !(0.0..50.).contains(&moved) {
+            return;
+        }
+        if last < 6885. && s >= 6885. {
+            self.active = self.pending;
+        }
+        if last < 6745. && s >= 6745. {
+            self.detection_time = Some(time - dt * (s - 6745.) / moved);
+        }
+    }
+
     /// Moves the car to lap distance `s`. `qualifies` is evaluated only when a
     /// detection point is crossed. Returns whether DRS may be open now.
     pub fn update(
@@ -225,8 +244,7 @@ impl Tracker {
 
     /// Withdraws any eligibility already earned, e.g. after a recovery.
     pub fn reset(&mut self) {
-        self.eligible.fill(false);
-        self.last_s = None;
+        *self = Self::default();
     }
 }
 

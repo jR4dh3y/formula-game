@@ -1,4 +1,4 @@
-"""Checks tools/car/teams.json against the gen22 roster contract.
+"""Checks tools/car/teams.json against the GEN26 roster contract.
 
 Run with: python3 -I tools/car/test_teams.py
 """

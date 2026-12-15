@@ -156,18 +156,19 @@ pub(super) fn panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2
 }
 
 fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, available: bool) {
-    section(ui, "Run benchmark");
-    ui.label(format!(
-        "{} cars · 20 seconds · fixed field, no contact.",
-        frontend.draft.opponents + 1
-    ));
-    ui.add_space(6.);
     let run = ui.add_enabled(
         available && frontend.benchmark.child.is_none(),
-        egui::Button::new(RichText::new("Run benchmark").strong())
-            .fill(RED)
-            .min_size(egui::vec2(ui.available_width().min(300.), 44.)),
+        egui::Button::new(
+            RichText::new(format!(
+                "Run benchmark  /  {} cars  /  20 s",
+                frontend.draft.opponents + 1
+            ))
+            .strong(),
+        )
+        .fill(RED)
+        .min_size(egui::vec2(ui.available_width().min(300.), 44.)),
     );
+    let run = run.on_hover_text("Fixed field, no contact, VSync off. Six captures after timing.");
     #[cfg(test)]
     frontend.widgets.insert("benchmark-run", run.rect);
     if run.clicked() {
@@ -180,7 +181,10 @@ fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, avail
         }
     }
     if !available {
-        ui.label(RichText::new("Choose an available circuit and car in Game play.").color(DIM));
+        ui.label(
+            RichText::new("Check Race setup and Team & driver for an available circuit and car.")
+                .color(DIM),
+        );
     }
     if let Some(message) = &frontend.benchmark.message {
         ui.add_space(6.);
@@ -229,11 +233,6 @@ fn setup_panel(ui: &mut egui::Ui, frontend: &Frontend, size: egui::Vec2) {
                 ui.end_row();
             }
         });
-    ui.add_space(8.);
-    ui.label("VSync is disabled during the run. Six screenshots are captured after timing.");
-    ui.label(
-        "Choose the circuit and car in Game play, the view in Camera, and image quality in Graphics.",
-    );
 }
 
 #[derive(Deserialize)]
@@ -253,8 +252,8 @@ mod tests {
     #[test]
     fn menu_launch_uses_selected_settings_and_the_normal_cli_contract() {
         let mut draft = Options::parse(std::iter::empty()).unwrap();
-        draft.track = if cfg!(feature = "exp") { "cota" } else { "spa" }.into();
-        draft.car = "gen22".into();
+        draft.track = "spa".into();
+        draft.car = "gen26".into();
         draft.team = "ferrari".into();
         draft.driver = "leclerc".into();
         draft.camera = Mode::Cockpit;
@@ -267,7 +266,7 @@ mod tests {
         let parsed =
             Options::parse(args.into_iter().map(|arg| arg.into_string().unwrap())).unwrap();
         assert_eq!(parsed.track, draft.track);
-        assert_eq!(parsed.car, "gen22");
+        assert_eq!(parsed.car, "gen26");
         assert_eq!(parsed.team, draft.team);
         assert_eq!(parsed.driver, draft.driver);
         assert_eq!(parsed.camera, Mode::Cockpit);

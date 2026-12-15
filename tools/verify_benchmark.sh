@@ -7,7 +7,7 @@ if [[ ${1:-} == --inside ]]; then
     status=0
     for run in first repeat; do
         if ! env -u WAYLAND_DISPLAY -u F1_WAYLAND WGPU_BACKEND=vulkan \
-            "$executable" --assets "$assets" --track spa --car rb6 \
+            "$executable" --assets "$assets" --track spa --car gen26 \
             --camera chase --size 1920x1080 --graphics high --mute \
             --benchmark "$output/$run" --benchmark-seed 24301 \
             > "$output/$run.log" 2>&1; then

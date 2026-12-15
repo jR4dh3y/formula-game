@@ -98,7 +98,6 @@ pub struct PackedInput {
     pub flags: u8,
 }
 const DRS_FLAG: u8 = 1;
-const HANDBRAKE_FLAG: u8 = 4;
 impl PackedInput {
     pub fn pack(input: &CarInput) -> Self {
         let unit = |x: f64| (x.clamp(0., 1.) * u16::MAX as f64).round() as u16;
@@ -106,8 +105,7 @@ impl PackedInput {
             steer: (input.steer.clamp(-1., 1.) * i16::MAX as f64).round() as i16,
             throttle: unit(input.throttle),
             brake: unit(input.brake),
-            flags: if input.drs { DRS_FLAG } else { 0 }
-                | if input.handbrake { HANDBRAKE_FLAG } else { 0 },
+            flags: if input.drs { DRS_FLAG } else { 0 },
         }
     }
     pub fn unpack(&self) -> CarInput {
@@ -116,12 +114,11 @@ impl PackedInput {
             throttle: self.throttle as f64 / u16::MAX as f64,
             brake: self.brake as f64 / u16::MAX as f64,
             drs: self.flags & DRS_FLAG != 0,
-            handbrake: self.flags & HANDBRAKE_FLAG != 0,
             ..CarInput::default()
         }
     }
     pub fn valid(&self) -> bool {
-        self.steer != i16::MIN && self.flags & !(DRS_FLAG | HANDBRAKE_FLAG) == 0
+        self.steer != i16::MIN && self.flags & !DRS_FLAG == 0
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -267,21 +264,19 @@ mod tests {
             let input = CarInput {
                 drs,
                 harvest: true,
-                handbrake: true,
                 ..CarInput::default()
             };
             let packed = PackedInput::pack(&input);
             assert!(packed.valid());
             let back = packed.unpack();
             assert_eq!(back.drs, drs);
-            assert!(back.handbrake);
             assert!(
                 !back.harvest,
                 "held samples must never replay a harvest toggle"
             );
         }
         let unknown = PackedInput {
-            flags: 8,
+            flags: 4,
             ..PackedInput::default()
         };
         assert!(!unknown.valid());

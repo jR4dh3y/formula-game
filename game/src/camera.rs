@@ -49,40 +49,31 @@ fn default_dynamics() -> f64 {
 impl Tuning {
     pub fn for_car(car: &str) -> Self {
         let modern = car.eq_ignore_ascii_case("gen22") || car.eq_ignore_ascii_case("gen26");
-        if car.eq_ignore_ascii_case("thar") {
-            // A tall SUV: the driver sits high and the chase view sits above
-            // the roof so a slide reads against the track.
-            return Self {
-                cockpit: View {
-                    height: 1.45,
-                    fore_aft: 0.1,
-                    pitch: 4.,
-                    fov: 70.,
-                },
-                tv: View {
-                    height: 2.15,
-                    fore_aft: -0.6,
-                    pitch: 8.,
-                    fov: 60.,
-                },
-                chase: View {
-                    height: 3.0,
-                    fore_aft: -7.8,
-                    pitch: 8.,
-                    fov: 60.,
-                },
-                shake: 0.3,
-                horizon: 0.65,
-                dynamics: default_dynamics(),
-            };
-        }
-        Self {
-            cockpit: View {
-                height: if modern { 1.00 } else { 0.96 },
+        // GEN26 mirrors sit substantially closer to the driver.
+        let cockpit = if car.eq_ignore_ascii_case("gen26") {
+            View {
+                height: 1.05,
+                fore_aft: -0.40,
+                pitch: 5.,
+                fov: 72.,
+            }
+        } else if modern {
+            View {
+                height: 1.04,
+                fore_aft: -0.26,
+                pitch: 5.,
+                fov: 61.,
+            }
+        } else {
+            View {
+                height: 0.96,
                 fore_aft: -0.18,
                 pitch: 3.,
                 fov: 64.,
-            },
+            }
+        };
+        Self {
+            cockpit,
             tv: View {
                 height: if modern { 1.35 } else { 1.30 },
                 fore_aft: if modern { -0.25 } else { -0.35 },
@@ -90,10 +81,10 @@ impl Tuning {
                 fov: 60.,
             },
             chase: View {
-                height: if modern { 1.85 } else { 1.65 },
-                fore_aft: if modern { -6.2 } else { -5.6 },
-                pitch: 4.5,
-                fov: 54.,
+                height: if modern { 1.29 } else { 1.65 },
+                fore_aft: if modern { -5.20 } else { -5.6 },
+                pitch: 6.9,
+                fov: 45.,
             },
             shake: 0.25,
             horizon: 0.65,
@@ -169,6 +160,7 @@ pub struct ChaseCamera {
     cut: bool,
     load: glam::DVec2,
     speed: f64,
+    wheelbase: f64,
     /// Share of the boom kept clear of a wall, and metres lifted over ground.
     boom: f64,
     lift: f64,
@@ -195,6 +187,7 @@ impl ChaseCamera {
             cut: true,
             load: glam::DVec2::ZERO,
             speed: 0.,
+            wheelbase: car.spec.wheelbase(),
             boom: 1.,
             lift: 0.,
             cockpit_eye: None,
@@ -270,17 +263,20 @@ impl ChaseCamera {
             // The rig only breathes along the car's axis: back with speed and
             // under power, closer under braking. Sideways motion comes from the
             // yaw lag alone, so the car turns in the frame and the horizon stays put.
+            // Incline the boom with the axle contacts, independent of
+            // suspension dive under braking.
+            let slope = car.grade(self.wheelbase) * self.look.x.cos();
             let eye = origin
-                + forward
+                + (forward + DVec3::Y * slope)
                     * (view.fore_aft
-                        - self.speed * strength * 0.6
+                        - self.speed * strength * 0.32
                         - self.load.x * strength * 0.012)
                 + DVec3::Y * view.height;
             // Free look swings the boom round the car.
             let turn = glam::DQuat::from_rotation_y(self.look.x);
             let eye = origin + turn * (eye - origin);
             let ahead = turn * forward;
-            let pitch = pitch - self.look.y;
+            let pitch = pitch - self.look.y - slope.atan();
             (
                 eye,
                 eye + ahead * (30. * pitch.cos()) - DVec3::Y * (30. * pitch.sin()),
@@ -381,7 +377,11 @@ impl ChaseCamera {
                 self.target = target;
             } else {
                 // Predict the translation before smoothing the load-dependent framing.
-                let advance = DVec3::new(car.velocity.x, 0., car.velocity.y) * dt;
+                let vertical = pose.grade(self.wheelbase)
+                    * car
+                        .velocity
+                        .dot(glam::DVec2::new(pose.yaw.sin(), pose.yaw.cos()));
+                let advance = DVec3::new(car.velocity.x, vertical, car.velocity.y) * dt;
                 self.position += advance;
                 self.target += advance;
                 let follow = 1. - (-dt * 12.).exp();
@@ -439,7 +439,6 @@ impl ChaseCamera {
             .looking_at(to_vec3(self.target), Vec3::Y);
         if let Projection::Perspective(lens) = projection {
             lens.near = if self.mode == Mode::Cockpit {
-                // GEN22 needs close forearms; RB6 relies on clipping its double-sided tub.
                 if self.cockpit_eye.is_some() {
                     0.04
                 } else {
@@ -453,7 +452,7 @@ impl ChaseCamera {
                     self.speed as f32
                         * (3.
                             + if self.motion_enabled {
-                                self.tuning.dynamics as f32 * 6.
+                                self.tuning.dynamics as f32 * 3.
                             } else {
                                 0.
                             })

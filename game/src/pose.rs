@@ -42,6 +42,12 @@ impl Pose {
         }
     }
 
+    /// Rise per metre between the axle centres, independent of suspension motion.
+    pub fn grade(&self, wheelbase: f64) -> f64 {
+        let [fl, fr, rl, rr] = self.ground;
+        ((fl + fr - rl - rr) / (2. * wheelbase)).clamp(-0.20, 0.20)
+    }
+
     fn resample_ground(
         &mut self,
         collision: &racecraft_sim::track::CollisionWorld,
@@ -141,6 +147,21 @@ impl Poses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grade_uses_both_axles_and_ignores_crossfall() {
+        let pose = Pose {
+            origin: DVec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+            steer: 0.,
+            wheels: [0.; 4],
+            ground: [2.4, 2.2, 2.1, 1.9],
+        };
+        assert!((pose.grade(3.) - 0.1).abs() < 1e-6);
+        assert!((pose.grade(4.) - 0.075).abs() < 1e-6);
+    }
 
     #[test]
     fn rendered_contacts_follow_a_step_instead_of_blending_road_heights() {

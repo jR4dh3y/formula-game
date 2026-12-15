@@ -240,19 +240,10 @@ fn asset_fingerprints(options: &Options) -> Result<BTreeMap<String, String>, Str
         format!("cars/{}/car.glb", options.car),
         format!("cars/{}/car.json", options.car),
     ];
-    if options.car == "gen22" {
-        if options.assets.join("cars/gen22/car_lod2.glb").is_file() {
-            names.push("cars/gen22/car_lod2.glb".into());
-        }
-        names.extend([
-            "cars/gen22/car_lod1.glb".into(),
-            "cars/gen22/teams.json".into(),
-        ]);
-        for lod in ["", "/lod1", "/lod2"] {
-            let compound = options.setup.compound.label().to_ascii_lowercase();
-            names.push(format!("cars/gen22/tyres{lod}/{compound}.png"));
-        }
-    }
+    names.extend([
+        "cars/gen26/car_lod1.glb".into(),
+        "cars/gen26/teams.json".into(),
+    ]);
     names.sort();
     names.dedup();
     for name in names {
@@ -315,6 +306,7 @@ pub fn advance(
     run: Option<ResMut<Run>>,
     mut session: ResMut<Session>,
     options: Res<Options>,
+    frontend: Res<crate::menu::Frontend>,
     mut frame: ResMut<FrameCount>,
     windows: Query<&Window>,
     mut exit: MessageWriter<AppExit>,
@@ -400,7 +392,7 @@ pub fn advance(
                 return;
             }
             if run.sample == SAMPLES {
-                match write_results(&run, &options) {
+                match write_results(&run, &options, frontend.video) {
                     Ok(()) => {
                         info!(
                             "Benchmark report: {}",
@@ -490,10 +482,14 @@ fn metrics(frames: &[f64], seconds: f64) -> Metrics {
     }
 }
 
-fn write_results(run: &Run, options: &Options) -> Result<(), String> {
+fn write_results(
+    run: &Run,
+    options: &Options,
+    video: crate::graphics::Video,
+) -> Result<(), String> {
     let initial: Vec<_> = run.initial.entrants.iter().map(|e| serde_json::json!({"position": e.car.position.to_array(), "speed_kmh": e.car.speed() * 3.6, "gear": e.car.powertrain.gear})).collect();
     let samples: Vec<_> = run.samples.iter().enumerate().map(|(i, s)| serde_json::json!({"tick": s.tick, "seconds": s.tick as f64 / PHYSICS_RATE, "state_fnv64": format!("{:016x}", state_hash(&s.race)), "file": format!("sample-{i}-tick-{}.png", s.tick)})).collect();
-    let report = serde_json::json!({"schema": 2, "workload": if options.benchmark_grid { "standing-grid-v1" } else { "selected-field-moving-start-v2" }, "duration_seconds": SECONDS, "physics_hz": PHYSICS_RATE, "physics_ticks": TICKS, "seed": options.benchmark_seed, "start_metres": options.benchmark_start, "track": options.track, "car": options.car, "camera": options.camera, "graphics": options.graphics, "logical_resolution": [options.width, options.height], "resolution": run.render_resolution, "vsync": false, "audio_muted": options.mute, "ai_cars": run.initial.entrants.iter().filter(|e| matches!(e.driver, Driver::Ai(_))).count(), "human_cars": run.initial.entrants.iter().filter(|e| matches!(e.driver, Driver::Human { .. })).count(), "player_slot": options.grid_slot, "contacts": 0, "minimum_clearance_metres": run.minimum_clearance.is_finite().then_some(run.minimum_clearance), "preflight_matches_measured": true, "final_state_fnv64": format!("{:016x}", run.expected_hash), "moving_start": initial, "asset_fnv64": run.asset_fingerprints, "metrics": metrics(&run.frames, run.measured_seconds), "samples": samples, "capture_policy": "Seeded stratified random ticks; exact preflight states rendered after timing, with 24 settling frames per sample. Loading, warmup and PNG readback/write are excluded from timing."});
+    let report = serde_json::json!({"schema": 2, "workload": if options.benchmark_grid { "standing-grid-v1" } else { "selected-field-moving-start-v2" }, "duration_seconds": SECONDS, "physics_hz": PHYSICS_RATE, "physics_ticks": TICKS, "seed": options.benchmark_seed, "start_metres": options.benchmark_start, "track": options.track, "car": options.car, "camera": options.camera, "graphics": options.graphics, "video": video, "logical_resolution": [options.width, options.height], "resolution": run.render_resolution, "vsync": false, "audio_muted": options.mute, "ai_cars": run.initial.entrants.iter().filter(|e| matches!(e.driver, Driver::Ai(_))).count(), "human_cars": run.initial.entrants.iter().filter(|e| matches!(e.driver, Driver::Human { .. })).count(), "player_slot": options.grid_slot, "contacts": 0, "minimum_clearance_metres": run.minimum_clearance.is_finite().then_some(run.minimum_clearance), "preflight_matches_measured": true, "final_state_fnv64": format!("{:016x}", run.expected_hash), "moving_start": initial, "asset_fnv64": run.asset_fingerprints, "metrics": metrics(&run.frames, run.measured_seconds), "samples": samples, "capture_policy": "Seeded stratified random ticks; exact preflight states rendered after timing, with 24 settling frames per sample. Loading, warmup and PNG readback/write are excluded from timing."});
     let json = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(run.output.join("benchmark.json"), json).map_err(|e| e.to_string())?;
     let mut csv = String::from("frame,seconds,milliseconds\n");
@@ -520,45 +516,45 @@ mod tests {
         let root = std::env::var("F1_TEST_ASSETS").expect("F1_TEST_ASSETS");
         let evidence = std::env::var("F1_BENCHMARK_PLAN_OUTPUT")
             .expect("F1_BENCHMARK_PLAN_OUTPUT on disk, not tmpfs");
-        for track in ["spa", "silverstone", "bahrain", "cota"]
+        let (track, car) = ("spa", "gen26");
+        let output = format!("{evidence}/{track}-{car}");
+        let options = Options::parse(
+            [
+                "--assets",
+                &root,
+                "--track",
+                track,
+                "--car",
+                car,
+                "--benchmark",
+                &output,
+            ]
             .into_iter()
-            .filter(|track| Options::track_enabled(track))
-        {
-            for car in ["rb6", "gen22"] {
-                let output = format!("{evidence}/{track}-{car}");
-                let options = Options::parse(
-                    [
-                        "--assets",
-                        &root,
-                        "--track",
-                        track,
-                        "--car",
-                        car,
-                        "--benchmark",
-                        &output,
-                    ]
-                    .into_iter()
-                    .map(str::to_owned),
-                )
-                .unwrap();
-                let source = crate::assets::load_race(&options).unwrap();
-                let (initial, run) =
-                    Run::plan(&options, &source).unwrap_or_else(|e| panic!("{track} {car}: {e}"));
-                assert_eq!(initial.entrants.len(), options.opponents + 1);
-                assert!(initial
-                    .entrants
-                    .iter()
-                    .all(|e| matches!(e.driver, Driver::Ai(_)) && e.car.speed() > 8.));
-                assert_eq!(run.samples.len(), 6);
-                let mut repeat = initial.clone();
-                for _ in 0..TICKS {
-                    repeat.step(&[]);
-                }
-                assert_eq!(state_hash(&repeat), run.expected_hash);
-                assert!(run.minimum_clearance >= 12.);
-                eprintln!("BENCHMARK_PLAN {track} {car}: moving={:.1}/{:.1}kmh clearance={:.1}m final={:016x}", initial.entrants[0].car.speed()*3.6, initial.entrants[1].car.speed()*3.6, run.minimum_clearance, run.expected_hash);
-            }
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let source = crate::assets::load_race(&options).unwrap();
+        let (initial, run) =
+            Run::plan(&options, &source).unwrap_or_else(|e| panic!("{track} {car}: {e}"));
+        assert_eq!(initial.entrants.len(), options.opponents + 1);
+        assert!(initial
+            .entrants
+            .iter()
+            .all(|e| matches!(e.driver, Driver::Ai(_)) && e.car.speed() > 8.));
+        assert_eq!(run.samples.len(), 6);
+        let mut repeat = initial.clone();
+        for _ in 0..TICKS {
+            repeat.step(&[]);
         }
+        assert_eq!(state_hash(&repeat), run.expected_hash);
+        assert!(run.minimum_clearance >= 12.);
+        eprintln!(
+            "BENCHMARK_PLAN {track} {car}: moving={:.1}/{:.1}kmh clearance={:.1}m final={:016x}",
+            initial.entrants[0].car.speed() * 3.6,
+            initial.entrants[1].car.speed() * 3.6,
+            run.minimum_clearance,
+            run.expected_hash
+        );
     }
 
     #[test]
