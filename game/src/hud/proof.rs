@@ -40,6 +40,7 @@ fn rendered_timing_and_pass_states() {
             "10000",
         ]
         .into_iter()
+        .chain(std::env::var_os("F1_TEST_ENGINE_ONLY").map(|_| "--engine-only"))
         .map(str::to_owned),
     )
     .unwrap();
@@ -54,7 +55,7 @@ fn rendered_timing_and_pass_states() {
     app.insert_resource(proof)
         .add_systems(Update, fixture.after(crate::camera::update));
     assert!(app.run().is_success());
-    assert_eq!(completed.load(Ordering::SeqCst), 7);
+    assert_eq!(completed.load(Ordering::SeqCst), 9);
 }
 
 fn fixture(
@@ -133,6 +134,7 @@ fn fixture(
             position: 5,
             until: session.race.tick + 900,
         });
+        session.messages.push("CONTACT", ACCENT, 2.5);
         session.race.events.push(RaceEvent::LapCompleted {
             entrant: player,
             lap: 1,
@@ -149,6 +151,8 @@ fn fixture(
                 racecraft_sim::hybrid::DeployMode::Boost
             };
             car.battery.power = 350_000.;
+        } else if car.spec.aero.active.is_some() {
+            car.active_aero.position = if proof.frame == 36 { 1. } else { 0. };
         }
     }
     if proof.frame == 60 {
@@ -163,6 +167,11 @@ fn fixture(
         }
         session.telemetry.pass.as_mut().unwrap().gained = false;
         session.telemetry.pass.as_mut().unwrap().position = 6;
+    }
+    // Exercise both radial wing positions independently of the battery.
+    if matches!(proof.frame, 61 | 79) {
+        session.race.entrants[player].car.active_aero.position =
+            if proof.frame == 61 { 1. } else { 0. };
     }
     if proof.frame == 90 {
         frontend.display.layout = Layout::Segments;
@@ -197,6 +206,9 @@ fn fixture(
                 lamp.charge,
                 session.race.entrants[player].car.battery.charge(hybrid) as f32
             );
+        } else if session.race.entrants[player].car.spec.aero.active.is_some() {
+            assert!(instruments::EnergyLamp::of(&session).is_none());
+            assert!(instruments::DrsLamp::of(&session).is_none());
         } else {
             let expected = if proof.frame < 60 {
                 instruments::DrsLamp::Ready
@@ -221,12 +233,16 @@ fn fixture(
     }
     let name = match proof.frame {
         30 => "timing-gained-digital",
+        43 if frontend.draft.engine_only => "wing-straight",
+        55 if frontend.draft.engine_only => "wing-corner",
         43 => "energy-overtake",
         55 => "energy-boost",
+        68 => "radial-straight",
         75 => "timing-lost-analog",
+        86 => "radial-corner",
         105 => "timing-first-lap",
         120 => "timing-finished",
-        135..=210 if proof.completed.load(Ordering::SeqCst) == 7 => {
+        135..=210 if proof.completed.load(Ordering::SeqCst) == 9 => {
             exit.write(bevy::app::AppExit::Success);
             return;
         }

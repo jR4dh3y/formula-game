@@ -340,7 +340,7 @@ fn build_app(mut options: Options) -> Result<App, String> {
         )
         .add_systems(
             EguiPrimaryContextPass,
-            (hud::update, menu::ui, race_loop::ui).chain(),
+            (hud::update, hud::chatter::draw, menu::ui, race_loop::ui).chain(),
         )
         .add_systems(wheel_dash::WheelDashPass, wheel_dash::draw)
         .add_systems(

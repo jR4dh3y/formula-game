@@ -158,15 +158,9 @@ pub(super) fn panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2
 fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, available: bool) {
     let run = ui.add_enabled(
         available && frontend.benchmark.child.is_none(),
-        egui::Button::new(
-            RichText::new(format!(
-                "Run benchmark  /  {} cars  /  20 s",
-                frontend.draft.opponents + 1
-            ))
-            .strong(),
-        )
-        .fill(RED)
-        .min_size(egui::vec2(ui.available_width().min(300.), 44.)),
+        egui::Button::new(RichText::new("Run benchmark").strong())
+            .fill(RED)
+            .min_size(egui::vec2(ui.available_width().min(300.), 44.)),
     );
     let run = run.on_hover_text("Fixed field, no contact, VSync off. Six captures after timing.");
     #[cfg(test)]
@@ -181,10 +175,7 @@ fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, avail
         }
     }
     if !available {
-        ui.label(
-            RichText::new("Check Race setup and Team & driver for an available circuit and car.")
-                .color(DIM),
-        );
+        ui.label(RichText::new("Choose an available circuit and car.").color(DIM));
     }
     if let Some(message) = &frontend.benchmark.message {
         ui.add_space(6.);
@@ -201,12 +192,10 @@ fn run_panel(ui: &mut egui::Ui, frontend: &mut Frontend, size: egui::Vec2, avail
         if frontend.benchmark.child.is_none() {
             if let Ok(bytes) = std::fs::read(output.join("benchmark.json")) {
                 if let Ok(report) = serde_json::from_slice::<Report>(&bytes) {
-                    ui.label(format!(
-                        "{:.1} avg FPS · {:.1} FPS 1% low · {:.2} ms p95",
-                        report.metrics.average_fps,
-                        report.metrics.one_percent_low_fps,
-                        report.metrics.p95_ms
-                    ));
+                    let m = report.metrics;
+                    ui.label(format!("Average     {:.1} FPS", m.average_fps));
+                    ui.label(format!("1% low       {:.1} FPS", m.one_percent_low_fps));
+                    ui.label(format!("95th percentile     {:.2} ms", m.p95_ms));
                 }
             }
         }
@@ -219,7 +208,9 @@ fn setup_panel(ui: &mut egui::Ui, frontend: &Frontend, size: egui::Vec2) {
         .spacing([20., 4.])
         .show(ui, |ui| {
             for (name, value) in [
-                ("Circuit", frontend.draft.track.clone()),
+                ("Circuit", frontend.draft.track.to_uppercase()),
+                ("Cars", (frontend.draft.opponents + 1).to_string()),
+                ("Duration", "20 seconds".to_owned()),
                 ("Car", frontend.draft.car.to_uppercase()),
                 ("Camera", frontend.draft.camera.label().to_owned()),
                 ("Graphics", frontend.graphics.label().to_owned()),

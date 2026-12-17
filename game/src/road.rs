@@ -118,6 +118,70 @@ fn shade_verge(mesh: &mut Mesh, tree: bool) {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
 }
 
+/// Match the collision ribbon, including when asphalt detail is disabled.
+/// Retain the original boundary vertices and interpolate all the glTF channels.
+fn refine_asphalt(mesh: &mut Mesh) {
+    use bevy::mesh::VertexAttributeValues::{Float32x2, Float32x3, Float32x4};
+    use racecraft_sim::track::collision::asphalt_strips;
+    let Some(Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        return;
+    };
+    let Some(indices) = mesh.indices() else {
+        return;
+    };
+    if mesh.primitive_topology() != bevy::mesh::PrimitiveTopology::TriangleList
+        || mesh
+            .attributes()
+            .any(|(_, v)| !matches!(v, Float32x2(_) | Float32x3(_) | Float32x4(_)))
+    {
+        return;
+    }
+    let triangles: Vec<_> = indices.iter().map(|i| i as u32).collect();
+    let mut out = Vec::with_capacity(triangles.len());
+    let mut added = Vec::new();
+    let mut rest = triangles.as_slice();
+    while let &[a, b, c, e, f, d, ..] = rest {
+        let count = asphalt_strips(
+            [a, b, c, e, f, d].map(|i| Vec3::from_array(points[i as usize]).as_dvec3()),
+        );
+        if count == 1 {
+            out.extend([a, b, c]);
+            rest = &rest[3..];
+            continue;
+        }
+        let (mut left, mut end) = (a, c);
+        for i in 1..count {
+            let t = i as f32 / count as f32;
+            let right = (points.len() + added.len()) as u32;
+            added.extend([(a, b, t), (c, d, t)]);
+            out.extend([left, right, end, end, right, right + 1]);
+            (left, end) = (right, right + 1);
+        }
+        out.extend([left, b, end, end, b, d]);
+        rest = &rest[6..];
+    }
+    if added.is_empty() {
+        return;
+    }
+    out.extend_from_slice(rest);
+    fn extend<const N: usize>(values: &mut Vec<[f32; N]>, added: &[(u32, u32, f32)]) {
+        values.reserve(added.len());
+        for &(a, b, t) in added {
+            let (start, end) = (values[a as usize], values[b as usize]);
+            values.push(std::array::from_fn(|i| start[i] + t * (end[i] - start[i])));
+        }
+    }
+    for (_, channel) in mesh.attributes_mut() {
+        match channel {
+            Float32x2(v) => extend(v, &added),
+            Float32x3(v) => extend(v, &added),
+            Float32x4(v) => extend(v, &added),
+            _ => unreachable!(),
+        }
+    }
+    mesh.insert_indices(Indices::U32(out));
+}
+
 fn asphalt(name: &str) -> bool {
     (name.contains("road") || name.contains("asph") || name.contains("tarmac"))
         && !name.contains("grass")
@@ -234,11 +298,12 @@ pub fn prepare(
         originals
             .entry(handle.0.id())
             .or_insert_with(|| (name.clone(), material.clone()));
-        if asphalt(&name) && enabled {
+        if asphalt(&name) {
             let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) else {
                 continue;
             };
-            if !mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1) {
+            refine_asphalt(&mut mesh);
+            if enabled && !mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1) {
                 let Some(points) = mesh
                     .attribute(Mesh::ATTRIBUTE_POSITION)
                     .and_then(|v| v.as_float3())
@@ -710,6 +775,39 @@ pub fn rubber_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asphalt_refinement_keeps_tyre_heights_and_texture_coordinates_together() {
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default())
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0., 0., 0.], [12., 0., 0.], [0., 0., 4.], [12., 0.24, 4.]],
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_UV_0,
+                vec![[0., 0.], [1., 0.], [0., 1.], [1., 1.]],
+            )
+            .with_inserted_indices(Indices::U16(vec![0, 1, 2, 2, 1, 3]));
+        refine_asphalt(&mut mesh);
+        let count = mesh.count_vertices();
+        assert!(count > 4);
+        let points = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing UVs")
+        };
+        assert_eq!(points.len(), uv.len());
+        for (p, t) in points.iter().zip(uv) {
+            assert!((p[0] - t[0] * 12.).abs() < 1e-5 && (p[1] - 0.24 * t[0] * t[1]).abs() < 1e-5);
+        }
+        refine_asphalt(&mut mesh);
+        assert_eq!(mesh.count_vertices(), count);
+    }
 
     #[test]
     fn rubber_texture_has_broken_dark_tracks_and_filtered_distance_levels() {

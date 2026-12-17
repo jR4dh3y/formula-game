@@ -6,6 +6,9 @@
 
 mod dsp;
 mod engine;
+mod grains;
+mod radio;
+pub(crate) const MAX_LINES: usize = radio::VOICES;
 
 pub use engine::EngineChoice;
 
@@ -40,8 +43,14 @@ pub struct Settings {
     pub engine: EngineChoice,
     pub master: f32,
     pub engine_volume: f32,
+    pub exhaust: f32,
+    pub intake: f32,
+    pub gearbox: f32,
+    pub turbo: f32,
     pub effects: f32,
     pub opponents: f32,
+    pub proximity_chat: bool,
+    pub radio: f32,
 }
 
 impl Default for Settings {
@@ -50,8 +59,14 @@ impl Default for Settings {
             engine: EngineChoice::MatchCar,
             master: 0.8,
             engine_volume: 1.,
+            exhaust: 1.,
+            intake: 1.,
+            gearbox: 1.,
+            turbo: 1.,
             effects: 0.8,
             opponents: 0.7,
+            proximity_chat: true,
+            radio: 0.85,
         }
     }
 }
@@ -59,11 +74,24 @@ impl Default for Settings {
 impl Settings {
     pub fn sanitize(&mut self) {
         let defaults = Self::default();
+        for gain in [
+            &mut self.exhaust,
+            &mut self.intake,
+            &mut self.gearbox,
+            &mut self.turbo,
+        ] {
+            *gain = if gain.is_finite() {
+                gain.clamp(0., 1.5)
+            } else {
+                1.
+            };
+        }
         for (value, default) in [
             (&mut self.master, defaults.master),
             (&mut self.engine_volume, defaults.engine_volume),
             (&mut self.effects, defaults.effects),
             (&mut self.opponents, defaults.opponents),
+            (&mut self.radio, defaults.radio),
         ] {
             *value = if value.is_finite() {
                 value.clamp(0., 1.)
@@ -94,6 +122,7 @@ struct Feed {
     revs: AtomicF32,
     throttle: AtomicF32,
     brake: AtomicF32,
+    electric: AtomicF32,
     gear: AtomicI32,
     limiter: AtomicBool,
     gain: AtomicF32,
@@ -104,11 +133,13 @@ struct Feed {
 
 #[derive(Default)]
 struct Shared {
+    radio: radio::Channel,
     active: AtomicBool,
     paused: AtomicBool,
     kind: AtomicU32,
     master: AtomicF32,
     engine: AtomicF32,
+    layers: [AtomicF32; 4],
     effects: AtomicF32,
     opponents: AtomicF32,
     onboard: AtomicF32,
@@ -116,6 +147,7 @@ struct Shared {
     slide: AtomicF32,
     lock: AtomicF32,
     kerb: AtomicF32,
+    kerb_pan: AtomicF32,
     offroad: AtomicF32,
     wheel_rps: AtomicF32,
     impact: AtomicF32,
@@ -130,6 +162,7 @@ struct Shared {
 
 #[derive(Resource)]
 pub(crate) struct GameAudio {
+    radio: radio::Director,
     shared: Arc<Shared>,
     slots: [Option<usize>; RIVALS],
     listener: Option<DVec3>,
@@ -213,6 +246,8 @@ struct Ambience {
     scrub: Biquad,
     kerb: Oscillator,
     kerb_tone: OnePole,
+    road: [Biquad; 2],
+    impact_crack: Biquad,
     offroad: OnePole,
     whine: Oscillator,
     thump: OnePole,
@@ -231,12 +266,14 @@ impl Ambience {
         Self {
             noise: [Noise::new(0xA11CE), Noise::new(0xB0B)],
             wind: [[OnePole::default(); 2]; 2],
-            wind_floor: [Biquad::highpass(90., 0.7); 2],
+            wind_floor: [Biquad::highpass(48., 0.7); 2],
             gust: OnePole::new(0.7),
             squeal: [Biquad::bandpass(1050., 9.), Biquad::bandpass(1620., 11.)],
             scrub: Biquad::bandpass(480., 0.8),
             kerb: Oscillator::default(),
-            kerb_tone: OnePole::new(260.),
+            kerb_tone: OnePole::new(380.),
+            road: [Biquad::bandpass(195., 0.85); 2],
+            impact_crack: Biquad::bandpass(1650., 0.85),
             offroad: OnePole::new(380.),
             whine: Oscillator::default(),
             thump: OnePole::new(160.),
@@ -256,6 +293,7 @@ struct Smoothed {
     active: f32,
     master: f32,
     engine: f32,
+    layers: [f32; 4],
     effects: f32,
     opponents: f32,
     onboard: f32,
@@ -263,6 +301,7 @@ struct Smoothed {
     slide: f32,
     lock: f32,
     kerb: f32,
+    kerb_pan: f32,
     offroad: f32,
     wheel_rps: f32,
 }
@@ -273,6 +312,7 @@ struct Targets {
     active: f32,
     master: f32,
     engine: f32,
+    layers: [f32; 4],
     effects: f32,
     opponents: f32,
     onboard: f32,
@@ -280,6 +320,7 @@ struct Targets {
     slide: f32,
     lock: f32,
     kerb: f32,
+    kerb_pan: f32,
     offroad: f32,
     wheel_rps: f32,
     crowd_gain: f32,
@@ -330,8 +371,10 @@ pub(crate) struct Mixer {
     shared: Arc<Shared>,
     player: Voice,
     player_space: Space,
+    reflections: [f32; 512],
     rivals: [Rival; RIVALS],
     ambience: Ambience,
+    radio: radio::Playback,
     bus: Bus,
     smoothed: Smoothed,
     targets: Targets,
@@ -348,17 +391,20 @@ impl Mixer {
         Self {
             player: Voice::new(kind, 0x51DE),
             player_space: Space::new(),
+            reflections: [0.; 512],
             rivals: std::array::from_fn(|index| Rival {
                 voice: Voice::new(kind, 0xC0FFEE + index as u32 * 977),
                 id: 0,
                 space: Space::new(),
             }),
             ambience: Ambience::new(),
+            radio: default(),
             bus: Bus::new(),
             smoothed: Smoothed {
                 active: 0.,
                 master: 0.,
                 engine: 0.,
+                layers: [1.; 4],
                 effects: 0.,
                 opponents: 0.,
                 onboard: 0.,
@@ -366,6 +412,7 @@ impl Mixer {
                 slide: 0.,
                 lock: 0.,
                 kerb: 0.,
+                kerb_pan: 0.,
                 offroad: 0.,
                 wheel_rps: 0.,
             },
@@ -383,6 +430,7 @@ impl Mixer {
             revs: feed.revs.get(),
             throttle: feed.throttle.get().clamp(0., 1.),
             brake: feed.brake.get().clamp(0., 1.),
+            electric: feed.electric.get(),
             gear: feed.gear.load(Ordering::Relaxed),
             limiter: feed.limiter.load(Ordering::Relaxed),
             onboard,
@@ -392,6 +440,7 @@ impl Mixer {
 
     fn read(&mut self) {
         let s = &self.shared;
+        self.radio.read(&s.radio);
         let t = &mut self.targets;
         t.active = if s.active.load(Ordering::Relaxed) {
             1.
@@ -402,6 +451,7 @@ impl Mixer {
         t.crowd_pan = s.crowd_pan.get();
         t.master = s.master.get();
         t.engine = s.engine.get();
+        t.layers = std::array::from_fn(|i| s.layers[i].get());
         t.effects = s.effects.get();
         t.opponents = s.opponents.get();
         t.onboard = s.onboard.get();
@@ -409,6 +459,7 @@ impl Mixer {
         t.slide = s.slide.get();
         t.lock = s.lock.get();
         t.kerb = s.kerb.get();
+        t.kerb_pan = s.kerb_pan.get();
         t.offroad = s.offroad.get();
         t.wheel_rps = s.wheel_rps.get();
         t.player_gain = s.player.gain.get();
@@ -434,6 +485,8 @@ impl Mixer {
                 t.rival_gain[index] = 0.;
                 if rival.space.gain < 1e-3 {
                     rival.id = id;
+                    // A different car entering this slot did not change gear.
+                    rival.voice.control.gear = feed.gear.load(Ordering::Relaxed);
                 }
                 continue;
             }
@@ -479,13 +532,17 @@ impl Mixer {
         m.active += (t.active - m.active) * smoothing(0.05);
         m.master += (t.master - m.master) * fast;
         m.engine += (t.engine - m.engine) * fast;
+        for (gain, target) in m.layers.iter_mut().zip(t.layers) {
+            *gain += (target - *gain) * fast;
+        }
         m.effects += (t.effects - m.effects) * fast;
         m.opponents += (t.opponents - m.opponents) * fast;
         m.onboard += (t.onboard - m.onboard) * slow;
         m.speed += (t.speed - m.speed) * slow;
         m.slide += (t.slide - m.slide) * smoothing(0.05);
         m.lock += (t.lock - m.lock) * smoothing(0.05);
-        m.kerb += (t.kerb - m.kerb) * smoothing(0.03);
+        m.kerb += (t.kerb - m.kerb) * smoothing(0.008);
+        m.kerb_pan += (t.kerb_pan - m.kerb_pan) * smoothing(0.008);
         m.offroad += (t.offroad - m.offroad) * smoothing(0.05);
         m.wheel_rps += (t.wheel_rps - m.wheel_rps) * slow;
         let wanted = Kind::from_index(self.shared.kind.load(Ordering::Relaxed));
@@ -493,15 +550,32 @@ impl Mixer {
         let step = 1. / (0.03 * RATE);
         self.switch += (target - self.switch).clamp(-step, step);
 
-        let player = self.player.sample();
+        // The final drive follows road speed even through an ignition cut.
+        let final_drive = self.ambience.whine.process(m.wheel_rps * 4.3 * 21.)
+            * 0.0015
+            * (0.35 + m.onboard)
+            * smoothstep(4., 40., m.speed);
+        let player = self.player.render(m.layers) + final_drive * m.layers[2];
         let (mut left, mut right) = self.player_space.place(
             player * self.smoothed.engine * self.switch,
             t.player_gain,
             t.player_pan,
         );
 
+        // Two early reflections at the cockpit sides. The component cancels
+        // in mono, keeping the same centre image and the rival pans intact.
+        let tap = self.frames as usize & 511;
+        self.reflections[tap] = (left + right) * 0.5;
+        let side = (self.reflections[(tap + 512 - 109) & 511]
+            - self.reflections[(tap + 512 - 277) & 511])
+            * (0.065 + 0.105 * self.smoothed.onboard);
+        left += side;
+        right -= side;
         let mut rivals = (0., 0.);
         for (index, rival) in self.rivals.iter_mut().enumerate() {
+            if t.rival_gain[index] == 0. && rival.space.gain < 1e-5 {
+                continue;
+            }
             let sample = rival.voice.sample() * self.switch;
             let (l, r) = rival
                 .space
@@ -516,7 +590,10 @@ impl Mixer {
         left += l * self.smoothed.effects;
         right += r * self.smoothed.effects;
 
-        let (left, right) = self.bus.process(left, right);
+        let call = self
+            .radio
+            .sample(self.shared.paused.load(Ordering::Relaxed));
+        let (left, right) = self.bus.process(left + call.0, right + call.1);
         let gain = self.smoothed.active * self.smoothed.master;
         (left * gain, right * gain)
     }
@@ -528,13 +605,19 @@ impl Mixer {
         // Wind: decorrelated left/right noise, buffeting more in the cockpit.
         let gust =
             1. + (0.15 + 0.3 * m.onboard) * a.gust.process(a.noise[0].next() * 6.).clamp(-1., 1.);
-        let wind_level = 0.09 * speed * speed * (0.55 + 0.6 * m.onboard) * gust;
+        let wind_level = 0.18 * speed * speed * (0.55 + 0.6 * m.onboard) * gust;
         let mut wind = [0f32; 2];
         for (side, value) in wind.iter_mut().enumerate() {
             let n = a.noise[side].next();
             let low = a.wind[side][0].process(n);
             let high = a.wind[side][1].process(n) - low;
             *value = a.wind_floor[side].process(low + 0.35 * high) * wind_level;
+        }
+        // Broadband tyre contact follows speed even before grip breaks.
+        for (side, value) in wind.iter_mut().enumerate() {
+            *value += a.road[side].process(a.noise[side].next())
+                * speed.sqrt()
+                * (0.075 + 0.075 * m.onboard);
         }
         // Tyres: a narrow-band squeal when sliding, a broad scrub underneath.
         let rolling = smoothstep(2., 14., m.speed);
@@ -547,17 +630,16 @@ impl Mixer {
         let scrub = a.scrub.process(a.noise[0].next()) * 0.12 * slide * rolling;
         // Kerbs drum at the stripe rate; grass and gravel rumble.
         let stripe = a.kerb.process((m.speed / 0.9).clamp(1., 120.));
-        let drum = a.kerb_tone.process(stripe.signum()) * 0.28 * m.kerb * rolling;
+        let ridge = (stripe - 0.55).max(0.) * 2.2;
+        let drum = a.kerb_tone.process(ridge * (1. + 0.4 * n) - 0.2) * 0.48 * m.kerb * rolling;
+        wind[0] += drum * (1. - m.kerb_pan);
+        wind[1] += drum * (1. + m.kerb_pan);
         let rumble = a.offroad.process(a.noise[1].next()) * 0.5 * m.offroad * rolling;
-        // Straight-cut gear whine, clearest in the cockpit.
-        let whine = a.whine.process(m.wheel_rps * 4.3 * 21.)
-            * 0.002
-            * (0.35 + m.onboard)
-            * smoothstep(4., 40., m.speed);
         // Impacts: a short low thump.
         let thump = if a.impact > 1e-3 {
             let body = a.thump.process(a.noise[0].next()) * 2.5 + a.thump_body.process(52.) * 0.5;
-            let value = body * a.impact * 0.6;
+            let crack = a.impact_crack.process(a.noise[1].next()) * a.impact.powi(6);
+            let value = body * a.impact * 0.6 + 0.32 * crack;
             a.impact *= 1. - 1. / (0.16 * RATE);
             value
         } else {
@@ -569,7 +651,7 @@ impl Mixer {
         if !self.shared.paused.load(Ordering::Relaxed) {
             a.thunder *= 1. - 1. / (2.2 * RATE);
         }
-        let center = squeal + scrub + drum + rumble + whine + thump + thunder;
+        let center = squeal + scrub + rumble + thump + thunder;
         let sample = crowd_sample(a.crowd_position);
         if !self.shared.paused.load(Ordering::Relaxed) {
             a.crowd_position = (a.crowd_position + 1) % CROWD_FRAMES;
@@ -616,6 +698,7 @@ pub fn setup(mut commands: Commands, mut sources: ResMut<Assets<Soundscape>>) {
         shared: shared.clone(),
     })));
     commands.insert_resource(GameAudio {
+        radio: default(),
         shared,
         slots: [None; RIVALS],
         listener: None,
@@ -625,6 +708,7 @@ pub fn setup(mut commands: Commands, mut sources: ResMut<Assets<Soundscape>>) {
 
 /// Placement of a car relative to the listener.
 struct Placement {
+    rear: f32,
     distance: f64,
     pan: f32,
     doppler: f32,
@@ -643,6 +727,7 @@ fn place(
     // Positive when the source moves away from the listener.
     let receding = (velocity - listener_velocity).dot(direction);
     Placement {
+        rear: direction.dot(right.cross(DVec3::Y)).max(0.) as f32,
         distance,
         pan: (direction.dot(right) * distance / (distance + 3.)) as f32,
         doppler: (SPEED_OF_SOUND / (SPEED_OF_SOUND + receding)).clamp(0.75, 1.3) as f32,
@@ -662,6 +747,10 @@ fn revs(car: &racecraft_sim::Car) -> f32 {
 fn publish(feed: &Feed, id: u32, car: &racecraft_sim::Car, throttle: f32, brake: f32) {
     feed.id.store(id, Ordering::Relaxed);
     feed.revs.set(revs(car));
+    let electric = car.spec.hybrid.as_ref().map_or(0., |spec| {
+        (car.battery.power / spec.mguk_power).clamp(-1., 1.) as f32
+    });
+    feed.electric.set(electric);
     feed.throttle.set(throttle);
     feed.brake.set(brake);
     feed.gear.store(car.powertrain.gear, Ordering::Relaxed);
@@ -684,6 +773,46 @@ fn crowd_mix(offsets: impl Iterator<Item = DVec3>, right: DVec3) -> (f32, f32) {
         weight += strength;
     }
     (weight.min(1.) * 0.86, 0.76 * direction / weight.max(0.001))
+}
+
+/// A short pull through three gears, then a lift. Route through the same
+/// engine and volume controls as the race, without touching the simulation.
+fn preview_engine(s: &Shared, t: f32, hybrid: bool) {
+    let (gear, revs) = if t < 1.8 {
+        (1, 0.09 + 0.88 * (t / 1.8).powf(0.68))
+    } else if t < 2.9 {
+        (2, 0.61 + 0.36 * ((t - 1.8) / 1.1).powf(0.78))
+    } else if t < 4.1 {
+        (3, 0.69 + 0.31 * ((t - 2.9) / 1.2).powf(0.85))
+    } else {
+        (3, 0.99 - (t - 4.1) * 0.71)
+    };
+    s.effects.set(0.);
+    s.opponents.set(0.);
+    s.onboard.set(1.);
+    s.wheel_rps.set(0.);
+    let engine = &s.player;
+    engine.revs.set(revs);
+    engine.gear.store(gear, Ordering::Relaxed);
+    engine
+        .limiter
+        .store((4.0..4.1).contains(&t), Ordering::Relaxed);
+    engine.throttle.set(if t < 4.1 { 1. } else { 0. });
+    engine.brake.set(0.);
+    engine.electric.set(if hybrid && gear > 1 {
+        if t < 4.1 {
+            0.6
+        } else {
+            -0.4
+        }
+    } else {
+        0.
+    });
+    engine.gain.set(1. - smoothstep(4.6, 5., t));
+    engine.pan.set(0.);
+    engine.doppler.set(1.);
+    engine.distance.set(0.);
+    s.active.store(true, Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,9 +850,32 @@ pub fn update(
     s.master.set(settings.master * settings.master);
     s.engine
         .set(settings.engine_volume * settings.engine_volume);
+    for (layer, value) in s.layers.iter().zip([
+        settings.exhaust,
+        settings.intake,
+        settings.gearbox,
+        settings.turbo,
+    ]) {
+        layer.set(value);
+    }
     s.effects.set(settings.effects * settings.effects);
     s.opponents.set(settings.opponents * settings.opponents);
 
+    if frontend.tab != crate::menu::Tab::Audio || !session.paused || frontend.muted {
+        frontend.audition = None;
+    }
+    if let Some(t) = frontend.audition {
+        preview_engine(s, t, !frontend.draft.engine_only);
+        let next = t + time.delta_secs();
+        frontend.audition = (next < 5.).then_some(next);
+        return;
+    }
+
+    let radio = if !settings.proximity_chat || frontend.muted || settings.master == 0. {
+        0.
+    } else {
+        settings.radio
+    };
     let impact = std::mem::take(&mut session.pending_impact);
     let race = &session.race;
     let car = &race.entrants[session.player].car;
@@ -738,6 +890,7 @@ pub fn update(
     let mut forward = look - eye;
     forward.y = 0.;
     let right = forward.normalize_or(DVec3::X).cross(DVec3::Y);
+    audio.radio.update(&session, &s.radio, radio, right);
     let (gain, pan) = crowd_mix(
         stands
             .iter()
@@ -747,7 +900,11 @@ pub fn update(
     s.crowd_gain.set(gain);
     s.crowd_pan.set(pan);
     let onboard = session.camera.mode == Mode::Cockpit;
-    s.onboard.set(if onboard { 1. } else { 0. });
+    s.onboard.set(match session.camera.mode {
+        Mode::Cockpit => 1.,
+        Mode::Tv => 0.56,
+        Mode::Chase => 0.,
+    });
 
     let input = session.guidance.activity.input;
     publish(
@@ -790,6 +947,15 @@ pub fn update(
             / 4.
     };
     s.kerb.set(share(&[Surface::Kerb]));
+    let mut side = 0.;
+    for (wheel, spec) in car.wheels.iter().zip(&car.spec.wheels) {
+        if wheel.surface == Surface::Kerb {
+            side += spec.position.x.signum();
+        }
+    }
+    let left = car.left();
+    s.kerb_pan
+        .set((0.4 * side * right.dot(DVec3::new(left.x, 0., left.y))) as f32);
     s.offroad.set(share(&[Surface::Grass, Surface::Gravel]));
     let radius = car.spec.wheels[2].radius;
     s.wheel_rps
@@ -860,6 +1026,9 @@ mod tests {
         let defaults = Settings::default();
         shared.master.set(defaults.master * defaults.master);
         shared.engine.set(1.);
+        for layer in &shared.layers {
+            layer.set(1.);
+        }
         shared.effects.set(defaults.effects * defaults.effects);
         shared
             .opponents
@@ -867,6 +1036,25 @@ mod tests {
         shared.player.gain.set(1.);
         shared.player.doppler.set(1.);
         Mixer::new(shared)
+    }
+
+    #[test]
+    fn menu_audition_plays_while_paused_and_fades_on_lift() {
+        let mut mixer = mixer(Kind::V10);
+        let s = mixer.shared.clone();
+        s.paused.store(true, Ordering::Relaxed);
+        s.active.store(false, Ordering::Relaxed);
+        for (t, gear) in [(0.5, 1), (2.0, 2), (3.5, 3)] {
+            preview_engine(&s, t, false);
+            assert_eq!(s.player.gear.load(Ordering::Relaxed), gear);
+            assert!(mixer.by_ref().take(4800).any(|v| v.abs() > 0.001));
+        }
+        preview_engine(&s, 5., false);
+        assert_eq!(s.player.gain.get(), 0.);
+        assert_eq!(s.player.throttle.get(), 0.);
+        assert_eq!(s.player.electric.get(), 0.);
+        preview_engine(&s, 3., true);
+        assert!(s.player.electric.get() > 0.);
     }
 
     #[test]
@@ -954,7 +1142,7 @@ mod tests {
 
     #[test]
     fn rapid_revs_shifts_slides_and_mute_stay_continuous_and_unclipped() {
-        for kind in [Kind::V6Hybrid, Kind::V8, Kind::V12] {
+        for kind in [Kind::V6Hybrid, Kind::V8, Kind::V10, Kind::V12] {
             let mut mixer = mixer(kind);
             let s = mixer.shared.clone();
             let (mut previous, mut peak, mut jump) = (0f32, 0f32, 0f32);
@@ -990,7 +1178,7 @@ mod tests {
 
     #[test]
     fn full_grid_effects_and_impacts_keep_headroom_at_maximum_volume() {
-        for kind in [Kind::V6Hybrid, Kind::V8, Kind::V12] {
+        for kind in [Kind::V6Hybrid, Kind::V8, Kind::V10, Kind::V12] {
             let mut mixer = mixer(kind);
             let s = mixer.shared.clone();
             for level in [&s.master, &s.engine, &s.effects, &s.opponents] {
@@ -1077,6 +1265,8 @@ mod tests {
         assert_eq!(EngineChoice::MatchCar.resolve("rb6"), Kind::V8);
         assert_eq!(EngineChoice::MatchCar.resolve("gen22"), Kind::V6Hybrid);
         assert_eq!(EngineChoice::V12.resolve("gen22"), Kind::V12);
+        let v10: Settings = serde_json::from_str(r#"{"engine":"v10"}"#).unwrap();
+        assert_eq!(v10.engine.resolve("gen26"), Kind::V10);
         let mut settings = Settings {
             master: f32::NAN,
             effects: 3.,
@@ -1087,7 +1277,42 @@ mod tests {
         assert_eq!(settings.effects, 1.);
         let restored: Settings = serde_json::from_str(r#"{"engine":"v12"}"#).unwrap();
         assert_eq!(restored.engine, EngineChoice::V12);
+        assert!(restored.proximity_chat);
+        assert_eq!(restored.exhaust, 1.);
+        settings.gearbox = 1.45;
+        settings.intake = -2.;
+        settings.turbo = f32::INFINITY;
+        settings.sanitize();
+        assert_eq!(
+            (settings.gearbox, settings.intake, settings.turbo),
+            (1.45, 0., 1.)
+        );
         assert_eq!(restored.master, Settings::default().master);
+    }
+
+    #[test]
+    fn player_layers_are_independent_and_can_be_silenced() {
+        let mut mixer = mixer(Kind::V6Hybrid);
+        let s = mixer.shared.clone();
+        s.player.revs.set(0.88);
+        s.player.throttle.set(1.);
+        s.onboard.set(1.);
+        s.effects.set(0.);
+        for layer in &s.layers {
+            layer.set(0.);
+        }
+        let mut energy = |gear| {
+            mixer.by_ref().take(48000).for_each(drop);
+            s.player.gear.store(gear, Ordering::Relaxed);
+            mixer.by_ref().take(8000).map(|x| x * x).sum::<f32>()
+        };
+        assert!(energy(1) < 1e-6);
+        for (index, layer) in s.layers.iter().enumerate() {
+            layer.set(1.);
+            assert!(energy(index as i32 + 2) > 1e-5, "inaudible layer {index}");
+            layer.set(0.);
+        }
+        assert!(energy(1) < 1e-6);
     }
 
     /// Writes a stereo listening demo for each engine:
@@ -1098,58 +1323,70 @@ mod tests {
         for (kind, name) in [
             (Kind::V6Hybrid, "v6-hybrid"),
             (Kind::V8, "v8"),
+            (Kind::V10, "v10"),
             (Kind::V12, "v12"),
         ] {
             let mut mixer = mixer(kind);
             let s = mixer.shared.clone();
             let mut samples = Vec::new();
-            let mut gear = 1;
-            let mut revs = 0.05f32;
-            for n in 0..RATE as usize * 16 {
-                let t = n as f32 / RATE;
-                let (throttle, brake) = match t {
-                    t if t < 1.5 => (0., 0.),
-                    t if t < 2.5 => (((t - 1.5) * 4.).min(0.6) * (1. - (t - 2.) * 2.).max(0.), 0.),
-                    t if t < 10.5 => (1., 0.),
-                    t if t < 13.5 => (0., 1.),
-                    _ => (0.15, 0.),
-                };
-                if n % CONTROL_FRAMES as usize == 0 {
-                    let dt = CONTROL_FRAMES as f32 / RATE;
-                    if t < 2.5 {
-                        revs = 0.02 + throttle * 0.5;
-                    } else if throttle > 0.5 {
-                        revs += dt * 0.55 / gear as f32;
-                        if revs > 0.985 && gear < 7 {
-                            gear += 1;
-                            revs -= 0.26;
-                        }
-                    } else {
-                        revs -= dt * 0.45;
-                        if revs < 0.45 && gear > 2 {
-                            gear -= 1;
-                            revs += 0.22;
-                        }
-                        revs = revs.max(0.08);
-                    }
-                    s.player.revs.set(revs);
-                    s.player.throttle.set(throttle);
-                    s.player.brake.set(brake);
-                    s.player.gear.store(gear, Ordering::Relaxed);
-                    s.speed.set(10. + gear as f32 * 10. * revs);
-                    s.wheel_rps.set((10. + gear as f32 * 10. * revs) / 2.2);
+            // Use the real automatic gearbox, clutch and rev response. Only
+            // road speed is scripted so all voices get the same run to eighth.
+            let mut session = crate::tests::session();
+            let car = &mut session.race.entrants[0].car;
+            let mut spec = racecraft_sim::CarSpec::gen26(car.spec.wheels, 5.4, 1.9);
+            spec.use_engine_only();
+            car.spec = Arc::new(spec);
+            let radius = car.spec.wheels[2].radius;
+            let engine = &car.spec.engine;
+            let mut highest = 1;
+            s.onboard.set(1.);
+            // Seconds, km/h. Publish at 60 Hz as in a race.
+            let run = [
+                (0., 0.),
+                (2.6, 100.),
+                (5.3, 200.),
+                (7.7, 260.),
+                (10.9, 300.),
+                (14.3, 320.),
+                (19., 335.),
+                (21.5, 100.),
+                (23., 145.),
+            ];
+            for frame in 0..23 * 60 {
+                let t = f64::from(frame) / 60.;
+                let k = run.partition_point(|&(time, _)| time <= t);
+                let (start, a) = run[k - 1];
+                let (end, b) = run[k];
+                let speed = (a + (b - a) * (t - start) / (end - start)) / 3.6;
+                let (throttle, brake) = if b < a { (0., 1.) } else { (1., 0.) };
+                for _ in 0..6 {
+                    car.powertrain
+                        .auto_shift(engine, speed, radius, throttle, brake);
+                    car.powertrain
+                        .drive_force(engine, throttle, speed, radius, 1. / 360.);
                 }
-                let (l, r) = mixer.frame();
-                samples.push((l * 32767.) as i16);
-                samples.push((r * 32767.) as i16);
+                if car.powertrain.gear > highest {
+                    highest = car.powertrain.gear;
+                    println!("{name} gear {highest} at {t:.3}s");
+                }
+                publish(&s.player, 1, car, throttle as f32, brake as f32);
+                s.speed.set(speed as f32);
+                s.wheel_rps
+                    .set((speed / (std::f64::consts::TAU * radius)) as f32);
+                for _ in 0..RATE as usize / 60 {
+                    let (l, r) = mixer.frame();
+                    samples.push((l * 32767.) as i16);
+                    samples.push((r * 32767.) as i16);
+                }
             }
+            assert_eq!(highest, 8);
             let path = std::env::temp_dir().join(format!("f1-engine-{name}.wav"));
             std::fs::write(&path, wav(&samples)).unwrap();
             println!("Listening sample: {}", path.display());
         }
     }
 
-    fn wav(samples: &[i16]) -> Vec<u8> {
+    pub(super) fn wav(samples: &[i16]) -> Vec<u8> {
         let size = samples.len() as u32 * 2;
         let rate = RATE as u32;
         let mut bytes = Vec::new();

@@ -400,6 +400,26 @@ impl CarSpec {
         car
     }
 
+    /// Offline alternative to GEN26 deployment. Size the engine for sustained
+    /// wheel power, with a long eighth for low wings and the tow.
+    pub fn use_engine_only(&mut self) {
+        if self.hybrid.take().is_none() {
+            return;
+        }
+        self.engine.max_power = 500_000.;
+        // Keep the default corner drag, with less sensitivity to wing trim.
+        // Even with minimum wing, straight mode should be drag limited.
+        self.aero.drag_area = 0.98;
+        self.aero.front_wing_drag = 0.012;
+        self.aero.rear_wing_drag = 0.024;
+        if let Some(active) = &mut self.aero.active {
+            active.drag = 0.30;
+        }
+        // Spread the final drop over the upper gears. Seventh still has to
+        // reach the shift lights at full wing, eighth needs headroom in a tow.
+        self.engine.gear_ratios = vec![18., 12.65, 10., 8.2, 7.1, 6.25, 5.61, 4.71];
+    }
+
     pub fn rb6(wheels: [WheelSpec; 4], length: f64, width: f64) -> Self {
         Self {
             name: "RB6".to_string(),

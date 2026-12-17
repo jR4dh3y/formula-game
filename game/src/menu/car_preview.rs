@@ -32,7 +32,7 @@ pub(crate) struct CarPreview {
     pub(super) ready: bool,
     failed: bool,
     retry_at: f64,
-    image_visible: std::sync::atomic::AtomicBool,
+    rendered_frames: u8,
 }
 
 impl CarPreview {
@@ -48,7 +48,7 @@ impl CarPreview {
             ready: false,
             failed: false,
             retry_at: 0.,
-            image_visible: std::sync::atomic::AtomicBool::default(),
+            rendered_frames: 0,
         }
     }
 
@@ -68,18 +68,48 @@ impl CarPreview {
     }
 
     pub(super) fn show(&self, ui: &mut egui::Ui) {
-        let size = egui::vec2(
-            ui.available_width(),
-            ui.available_width() * SIZE.1 as f32 / SIZE.0 as f32,
-        );
-        let response = ui.add(egui::Image::new((self.texture, size)));
-        self.image_visible.store(
-            ui.is_rect_visible(response.rect),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let aspect = SIZE.0 as f32 / SIZE.1 as f32;
+        let width = ui
+            .available_width()
+            .min(ui.available_height().max(150.) * aspect);
+        let size = egui::vec2(width, width / aspect);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        self.paint(ui, rect);
+    }
+
+    fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let painter = ui.painter_at(rect);
+        if self.ready {
+            // A soft contact shadow on the team-coloured studio floor.
+            for i in 0..18 {
+                let extent = 1. - i as f32 * 0.029;
+                let points = (0..48)
+                    .map(|n| {
+                        let a = n as f32 * std::f32::consts::TAU / 48.;
+                        let x = a.cos() * 0.45 * extent;
+                        rect.center()
+                            + egui::vec2(
+                                x * rect.width(),
+                                (0.16 - x * 0.38 + a.sin() * 0.133 * extent) * rect.height(),
+                            )
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(
+                    points,
+                    egui::Color32::from_black_alpha(18),
+                    egui::Stroke::NONE,
+                ));
+            }
+            painter.image(
+                self.texture,
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+        }
         if !self.ready {
             ui.painter().text(
-                response.rect.center(),
+                rect.center(),
                 egui::Align2::CENTER_CENTER,
                 if self.failed {
                     "Car preview unavailable. Check the car assets."
@@ -97,8 +127,6 @@ pub(crate) fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut textures: ResMut<EguiUserTextures>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let image = images.add(Image::new_target_texture(
         SIZE.0,
@@ -117,7 +145,7 @@ pub(crate) fn setup(
         ready: false,
         failed: false,
         retry_at: 0.,
-        image_visible: std::sync::atomic::AtomicBool::new(true),
+        rendered_frames: 0,
     });
     commands.spawn((
         PreviewCamera,
@@ -125,33 +153,34 @@ pub(crate) fn setup(
         Camera {
             order: -2,
             is_active: false,
-            clear_color: Color::srgb_u8(9, 10, 12).into(),
+            clear_color: Color::NONE.into(),
             ..default()
         },
         RenderTarget::Image(image.into()),
         RenderLayers::layer(LAYER),
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::FixedVertical {
-                viewport_height: 3.8,
+                viewport_height: 3.24,
             },
             ..OrthographicProjection::default_3d()
         }),
-        Transform::from_xyz(8., 4.8, 9.).looking_at(Vec3::new(0., 0.5, 0.35), Vec3::Y),
-        Exposure { ev100: 10.5 },
+        Transform::from_xyz(9., 4.3, 8.).looking_at(Vec3::new(0., 0.56, 0.14), Vec3::Y),
+        Exposure { ev100: 8.9 },
         Tonemapping::AcesFitted,
         Msaa::Sample4,
     ));
     for (position, intensity) in [
         (Vec3::new(4., 7., 6.), 4_000_000.),
-        (Vec3::new(-5., 3., -4.), 2_000_000.),
+        (Vec3::new(-5., 3., -4.), 3_400_000.),
+        (Vec3::new(0., 6., -2.), 1_600_000.),
     ] {
         commands.spawn((
             PreviewLight,
             PointLight {
                 intensity,
                 range: 30.,
-                radius: 1.5,
-                shadow_maps_enabled: true,
+                radius: 3.,
+                shadow_maps_enabled: position.x > 0.,
                 ..default()
             },
             Transform::from_translation(position),
@@ -159,16 +188,6 @@ pub(crate) fn setup(
             RenderLayers::layer(LAYER),
         ));
     }
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(200., 200.))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb_u8(22, 23, 27),
-            perceptual_roughness: 1.,
-            ..default()
-        })),
-        Transform::from_xyz(0., -0.025, 0.),
-        RenderLayers::layer(LAYER),
-    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,29 +198,30 @@ pub(crate) fn update(
     server: Res<AssetServer>,
     time: Res<Time>,
     mut preview: ResMut<CarPreview>,
+    pipelines: Res<crate::graphics::PipelinesSettled>,
+    textures: Res<crate::textures::TextureJobs>,
+    meshes: Res<crate::meshes::MeshJobs>,
     mut cameras: Query<&mut Camera, With<PreviewCamera>>,
     mut lights: Query<&mut Visibility, With<PreviewLight>>,
 ) {
+    // Prewarm while on the grid page. Once complete this is a static
+    // studio photograph, so leave the render target untouched between visits.
     let visible = matches!(session.screen, Screen::Main | Screen::Paused)
-        && frontend.tab == Tab::Car
+        && matches!(frontend.tab, Tab::Track | Tab::Car | Tab::Setup)
         && frontend.benchmark.child.is_none();
-    let light_vis = if visible {
-        Visibility::Inherited
-    } else {
-        Visibility::Hidden
-    };
-    for mut light in &mut lights {
-        light.set_if_neq(light_vis);
-    }
-    for mut camera in &mut cameras {
-        camera.is_active = visible
-            && (!preview.ready
-                || preview
-                    .image_visible
-                    .load(std::sync::atomic::Ordering::Relaxed));
-    }
-    if !visible {
-        return;
+    if !visible || preview.ready {
+        for mut camera in &mut cameras {
+            camera.is_active = false;
+        }
+        for mut light in &mut lights {
+            light.set_if_neq(Visibility::Hidden);
+        }
+        if !visible {
+            if !preview.ready {
+                preview.rendered_frames = 0;
+            }
+            return;
+        }
     }
     let selected = (
         frontend.draft.car.clone(),
@@ -209,6 +229,9 @@ pub(crate) fn update(
         frontend.draft.team.clone(),
         frontend.draft.driver.clone(),
     );
+    if preview.ready && preview.selected.as_ref() == Some(&selected) {
+        return;
+    }
     let retry = preview.failed && time.elapsed_secs_f64() >= preview.retry_at;
     let model = || {
         let team = frontend
@@ -245,6 +268,7 @@ pub(crate) fn update(
         preview.asset = Some(scene);
         preview.selected = Some(selected);
         preview.ready = false;
+        preview.rendered_frames = 0;
         preview.scene_ready = false;
         preview.textures.clear();
         preview.failed = false;
@@ -264,12 +288,32 @@ pub(crate) fn update(
             Some(LoadState::Failed(_))
         )
     });
-    preview.ready = preview.scene_ready
+    let loaded = preview.scene_ready
+        && textures.pending == 0
+        && meshes.pending == 0
         && !preview.failed
         && preview
             .textures
             .iter()
             .all(|texture| server.is_loaded_with_dependencies(texture.id()));
+    for mut camera in &mut cameras {
+        camera.is_active = loaded;
+    }
+    for mut light in &mut lights {
+        light.set_if_neq(if loaded {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    // Asset readiness precedes GPU upload and pipeline specialization.
+    // Keep the first incomplete render passes out of the UI.
+    preview.rendered_frames = if loaded {
+        preview.rendered_frames.saturating_add(1)
+    } else {
+        0
+    };
+    preview.ready = preview.rendered_frames >= 5 && pipelines.ready();
 }
 
 #[allow(clippy::too_many_arguments)]

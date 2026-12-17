@@ -265,6 +265,45 @@ fn gen22_rig_uses_local_axes_and_keeps_uprights_free_of_wheel_spin() {
 }
 
 #[test]
+fn active_flaps_follow_the_actuator_around_their_local_hinges() {
+    let angles = assets::wing_travel("redbull");
+    assert_eq!(angles, assets::wing_travel("alpine"));
+    assert_ne!(angles, assets::wing_travel("audi"));
+    assert!(angles[1] < angles[0] && angles[0] < 0.);
+    let mut app = App::new();
+    app.insert_resource(session())
+        .init_resource::<Time<Fixed>>()
+        .add_systems(Update, assets::sync_cars);
+    let rest = Transform::from_rotation(Quat::from_rotation_y(0.4));
+    let parts = angles.map(|angle| {
+        app.world_mut()
+            .spawn((
+                assets::RigPart {
+                    entrant: 0,
+                    kind: assets::RigKind::ActiveFlap(angle),
+                    rest,
+                },
+                rest,
+            ))
+            .id()
+    });
+    for position in [0.5, 1., 0.] {
+        app.world_mut().resource_mut::<Session>().race.entrants[0]
+            .car
+            .active_aero
+            .position = position;
+        app.update();
+        for (part, angle) in parts.into_iter().zip(angles) {
+            let actual = app.world().get::<Transform>(part).unwrap().rotation;
+            assert!(actual.abs_diff_eq(
+                rest.rotation * Quat::from_rotation_x(angle * position as f32),
+                1e-5
+            ));
+        }
+    }
+}
+
+#[test]
 fn gen26_only_rotors_spin_while_all_four_uprights_follow_travel() {
     let mut state = session();
     let car = &mut state.race.entrants[0].car;
@@ -564,7 +603,7 @@ fn rendered_menu_and_track_selection() {
 
 #[derive(Resource, Default)]
 struct MenuProbe {
-    navigation: Option<String>,
+    previous_roots: Vec<Entity>,
     initial_time: Option<f64>,
     stage: usize,
     ticks: usize,
@@ -617,23 +656,7 @@ fn menu_click(
     name: &str,
 ) {
     use bevy_egui::egui::{Event, Modifiers, PointerButton};
-    let control = if !frontend.widgets.contains_key(name)
-        && matches!(name, "Driver assists" | "Race setup" | "Race HUD")
-    {
-        probe.navigation = Some(name.into());
-        "settings-navigation"
-    } else {
-        name
-    };
-    let button = frontend
-        .widgets
-        .get(control)
-        .unwrap_or_else(|| panic!("missing UI control {control}"));
-    let position = if frontend.widgets.contains_key("settings-navigation-popup") {
-        button.left_center() + bevy_egui::egui::vec2(40., 0.)
-    } else {
-        button.center()
-    };
+    let position = frontend.widgets[name].center();
     let mut input = inputs.single_mut().unwrap();
     input.0.events.push(Event::PointerMoved(position));
     input.0.events.push(Event::PointerButton {
@@ -678,7 +701,10 @@ fn menu_probe(
     options: Res<Options>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut inputs: Query<&mut bevy_egui::EguiInput, With<bevy_egui::PrimaryEguiContext>>,
-    roots: Query<(), With<assets::RaceVisualRoot>>,
+    roots: Query<
+        (Entity, Has<assets::CarVisual>, Has<WorldAssetRoot>),
+        With<assets::RaceVisualRoot>,
+    >,
     cameras: Query<(), With<bevy_egui::PrimaryEguiContext>>,
     steering_wheels: Query<&assets::SteeringWheelVisual>,
     rig_parts: Query<&assets::RigPart>,
@@ -707,39 +733,6 @@ fn menu_probe(
                 pressed: false,
                 modifiers: Modifiers::default(),
             });
-        return;
-    }
-    if let Some(name) = probe.navigation.take() {
-        probe.ticks += 1;
-        if probe.ticks < 12 || !frontend.widgets.contains_key(name.as_str()) {
-            probe.navigation = Some(name);
-            return;
-        }
-        if let Some(popup) = frontend.widgets.get("settings-navigation-popup") {
-            let button = frontend.widgets[name.as_str()];
-            if button.intersect(*popup).height() < button.height().min(12.) {
-                let mut input = inputs.single_mut().unwrap();
-                input.0.events.push(Event::PointerMoved(popup.center()));
-                input.0.events.push(Event::MouseWheel {
-                    unit: bevy_egui::egui::MouseWheelUnit::Point,
-                    phase: bevy_egui::egui::TouchPhase::Move,
-                    delta: bevy_egui::egui::vec2(
-                        0.,
-                        if button.center().y > popup.center().y {
-                            -180.
-                        } else {
-                            180.
-                        },
-                    ),
-                    modifiers: Modifiers::default(),
-                });
-                probe.navigation = Some(name);
-                probe.ticks = 0;
-                return;
-            }
-        }
-        menu_click(&mut probe, &mut inputs, &frontend, &name);
-        probe.ticks = 0;
         return;
     }
     probe.ticks += 1;
@@ -824,6 +817,7 @@ fn menu_probe(
             probe.ticks = 0;
         }
         4 if probe.ticks > 12 => {
+            probe.previous_roots = roots.iter().map(|(entity, ..)| entity).collect();
             menu_click(&mut probe, &mut inputs, &frontend, "start");
             probe.stage = 5;
             probe.ticks = 0;
@@ -848,11 +842,14 @@ fn menu_probe(
                 frontend.aids
             );
             assert_eq!(session.camera.mode, mode);
-            assert_eq!(
-                roots.iter().count(),
-                2,
+            // Road and scenery chunks are also race roots. Check their lifetime
+            // directly, then verify the new solo entry and circuit.
+            assert!(
+                probe.previous_roots.iter().all(|&id| !roots.contains(id)),
                 "old scene roots leaked across a track switch"
             );
+            assert_eq!(roots.iter().filter(|(_, car, _)| *car).count(), 1);
+            assert_eq!(roots.iter().filter(|(_, _, track)| *track).count(), 1);
             assert_eq!(cameras.iter().count(), 1);
             assert!(
                 steering_wheels

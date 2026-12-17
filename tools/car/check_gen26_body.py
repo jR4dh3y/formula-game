@@ -25,7 +25,9 @@ def check(path, meta):
         raise ValueError(f"{path}: helmet off centre")
 
     bounds = []
-    for name, angle in [("front_flap", -0.13), ("drs_flap", meta["drs"]["open_angle"])]:
+    travel = json.loads((Path(__file__).resolve().parents[2] / "game/src/wing_travel.json").read_text())
+    front, rear = -np.radians(travel[path.parent.name])
+    for name, angle in [("front_flap", front), ("drs_flap", rear)]:
         p, _, hinge = model.mesh(name)
         if name == "drs_flap":
             if not np.allclose(hinge, meta["drs"]["pivot"], atol=1e-5):
@@ -44,6 +46,13 @@ def check(path, meta):
         if min(-p[:, 0].min(), p[:, 0].max()) < 0.48 or abs(p[:, 2].min()) > 0.06:
             raise ValueError(f"{path}: check span and trailing edge of {name}")
         leading = p[:, 2] > p[:, 2].max() - 0.015
+        # Measure the inboard leading edge, avoiding fixed endplate fittings.
+        mid = p[(abs(p[:, 0]) > 0.20) & (abs(p[:, 0]) < 0.43)]
+        edge = mid[mid[:, 2] > mid[:, 2].max() - 0.01].mean(0)
+        travel_mm = 1000 * (edge @ rotation(0, angle).T - edge)[1]
+        print(f"{path.parent.name} {path.name} {name} lift {travel_mm:.1f} mm")
+        if not 30 < travel_mm < 110:
+            raise ValueError(f"{path}: check {name} leading edge travel")
         last = -np.inf
         for fraction in np.linspace(0, 1, 5):
             q = p @ rotation(0, angle * fraction).T + hinge

@@ -55,6 +55,7 @@ struct Targets {
     images: Option<[Handle<Image>; 2]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     mut menu: ResMut<Frontend>,
     session: Res<Session>,
@@ -63,11 +64,20 @@ fn prepare(
     mut images: ResMut<Assets<Image>>,
     mut textures: ResMut<EguiUserTextures>,
     mut capture: ResMut<Capture>,
+    pipelines: Option<Res<crate::graphics::PipelinesSettled>>,
+    textures_pending: Option<Res<crate::textures::TextureJobs>>,
+    meshes_pending: Option<Res<crate::meshes::MeshJobs>>,
 ) {
     let enabled = matches!(menu.tab, Tab::Graphics | Tab::Effects)
         && matches!(session.screen, Screen::Main | Screen::Paused)
         && session.ready
         && menu.benchmark.child.is_none();
+    if enabled && menu.preview.settling > 0 {
+        let ready = pipelines.is_none_or(|p| p.ready())
+            && textures_pending.is_none_or(|jobs| jobs.pending == 0)
+            && meshes_pending.is_none_or(|jobs| jobs.pending == 0);
+        menu.preview.settling = if ready { menu.preview.settling - 1 } else { 4 };
+    }
     let mut size = windows
         .single()
         .ok()

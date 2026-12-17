@@ -107,7 +107,13 @@ impl Preferences {
                     pitch: 4.5,
                     fov: 54.,
                 };
-                if view.chase == previous_chase {
+                let low_chase = crate::camera::View {
+                    height: 1.29,
+                    fore_aft: -5.2,
+                    pitch: 6.9,
+                    fov: 45.,
+                };
+                if view.chase == previous_chase || (id == "gen26" && view.chase == low_chase) {
                     view.chase = Tuning::for_car(id).chase;
                 }
                 if view.cockpit == old {
@@ -322,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_stock_gen26_chase_view_moves_closer() {
+    fn only_stock_gen26_chase_views_migrate() {
         let options = Options::parse(std::iter::empty()).unwrap();
         let mut prefs = Preferences::defaults(&options);
         let mut old = crate::camera::View {
@@ -330,6 +336,15 @@ mod tests {
             fore_aft: -6.2,
             pitch: 4.5,
             fov: 54.,
+        };
+        prefs.views.get_mut("gen26").unwrap().chase = old;
+        prefs.sanitize();
+        assert_eq!(prefs.views["gen26"].chase, Tuning::for_car("gen26").chase);
+        old = crate::camera::View {
+            height: 1.29,
+            fore_aft: -5.2,
+            pitch: 6.9,
+            fov: 45.,
         };
         prefs.views.get_mut("gen26").unwrap().chase = old;
         prefs.sanitize();
@@ -400,6 +415,8 @@ mod tests {
         prefs.views.get_mut("gen22").unwrap().cockpit.height = 1.12;
         prefs.audio.engine = crate::audio::EngineChoice::V12;
         prefs.audio.opponents = 0.25;
+        prefs.audio.proximity_chat = false;
+        prefs.audio.radio = 0.62;
         prefs.display = crate::hud::Settings {
             layout: crate::hud::Layout::Gauges,
             map: crate::hud::MapMode::Nearby,

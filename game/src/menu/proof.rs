@@ -43,13 +43,16 @@ struct Proof {
     step: usize,
     car_step: usize,
     scrolled: bool,
+    clicked_chat: bool,
+    comparison_step: u8,
+    header: Option<[egui::Rect; 4]>,
     frames: usize,
     ticks: usize,
     release: Option<egui::Pos2>,
     captures: Arc<AtomicUsize>,
     requested: usize,
     done: Arc<AtomicBool>,
-    began: Option<std::time::Instant>,
+    last_progress: Option<(usize, std::time::Instant)>,
     initial_time: Option<f64>,
 }
 fn snapshot(commands: &mut Commands, proof: &mut Proof, name: &str) {
@@ -99,7 +102,16 @@ fn drive(
     meshes: Query<&bevy::camera::visibility::RenderLayers, With<Mesh3d>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let began = *proof.began.get_or_insert_with(std::time::Instant::now);
+    // Loading the grid can consume much of a run on slower GPUs. Watch for
+    // a stuck page independently of the time spent on previous pages.
+    let step = proof.step;
+    let (previous, began) = proof
+        .last_progress
+        .get_or_insert_with(|| (step, std::time::Instant::now()));
+    if *previous != step {
+        *previous = step;
+        *began = std::time::Instant::now();
+    }
     assert!(
         began.elapsed().as_secs() < 150,
         "settings proof stalled at {} (car step {}, preview ready {}, team {})",
@@ -132,19 +144,18 @@ fn drive(
         return;
     }
     let rect = contexts.ctx_mut().unwrap().content_rect();
+    let header = ["Race", "Garage", "Driving", "Settings"].map(|name| frontend.widgets[name]);
+    assert_eq!(
+        *proof.header.get_or_insert(header),
+        header,
+        "navigation moved between pages"
+    );
     for tab in Tab::ALL {
         let name = tab.label();
         let Some(widget) = frontend.widgets.get(name) else {
             continue;
         };
-        let widget = if let Some(popup) = frontend.widgets.get("settings-navigation-popup") {
-            if !popup.intersects(*widget) {
-                continue;
-            }
-            widget.intersect(*popup)
-        } else {
-            *widget
-        };
+        let widget = *widget;
         assert!(
             rect.contains_rect(widget),
             "tab {name} outside viewport: {widget:?}"
@@ -158,49 +169,27 @@ fn drive(
         rect.contains_rect(frontend.widgets["settings-body"]),
         "settings body overflows viewport"
     );
+    if session.screen == Screen::Main {
+        let quit = frontend.widgets["quit"];
+        assert!(
+            rect.contains_rect(quit)
+                && frontend.widgets["start"]
+                    .y_range()
+                    .intersects(quit.y_range()),
+            "quit action wrapped: {quit:?}"
+        );
+    }
     match proof.step {
         step if step < Tab::ALL.len() => {
             let tab = Tab::ALL[proof.step];
             let label = tab.label();
             if frontend.tab != tab {
-                if let (Some(button), Some(popup)) = (
-                    frontend.widgets.get(label),
-                    frontend.widgets.get("settings-navigation-popup"),
-                ) {
-                    if button.intersect(*popup).height() < button.height().min(12.) {
-                        input
-                            .0
-                            .events
-                            .push(egui::Event::PointerMoved(popup.center()));
-                        input.0.events.push(egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            phase: egui::TouchPhase::Move,
-                            delta: egui::vec2(
-                                0.,
-                                if button.center().y > popup.center().y {
-                                    -180.
-                                } else {
-                                    180.
-                                },
-                            ),
-                            modifiers: egui::Modifiers::default(),
-                        });
-                        proof.ticks = 0;
-                        return;
-                    }
-                }
                 let button = frontend
                     .widgets
                     .get(label)
-                    .or_else(|| frontend.widgets.get("settings-navigation"))
+                    .or_else(|| frontend.widgets.get(tab.group()))
                     .expect("settings navigation is missing");
-                let position =
-                    if let Some(popup) = frontend.widgets.get("settings-navigation-popup") {
-                        button.intersect(*popup).left_center() + egui::vec2(40., 0.)
-                    } else {
-                        button.center()
-                    };
-                click(&mut proof, &mut input, position);
+                click(&mut proof, &mut input, button.center());
                 proof.ticks = 0;
                 return;
             }
@@ -262,11 +251,9 @@ fn drive(
                 proof.ticks = 0;
                 return;
             }
-            if tab == Tab::Audio
-                && !proof.scrolled
-                && frontend.audio.engine != crate::audio::EngineChoice::V12
-            {
-                let button = frontend.widgets["3.0 V12"];
+            if tab == Tab::Audio && !proof.scrolled && !proof.clicked_chat {
+                let chat = frontend.audio.engine == crate::audio::EngineChoice::V12;
+                let button = frontend.widgets[if chat { "prox-toggle" } else { "3.0 V12" }];
                 // A widget may be inside the window but clipped below the scroll
                 // viewport, especially at 640×600. Scroll it into view before clicking.
                 let body = frontend.widgets["settings-content"];
@@ -291,14 +278,53 @@ fn drive(
                     proof.ticks = 0;
                     return;
                 }
-                // A justified radio row includes blank space; click its visible icon.
                 click(
                     &mut proof,
                     &mut input,
                     button.left_center() + egui::vec2(8., 0.),
                 );
+                proof.clicked_chat = chat;
                 proof.ticks = 0;
                 return;
+            }
+            if tab == Tab::Audio && !proof.scrolled {
+                assert!(!frontend.audio.proximity_chat);
+                assert_eq!(
+                    frontend.audio.radio,
+                    crate::audio::Settings::default().radio
+                );
+            }
+            if tab == Tab::Effects && rect.width() >= 1150. && rect.height() >= 720. {
+                match proof.comparison_step {
+                    0 => {
+                        click(
+                            &mut proof,
+                            &mut input,
+                            frontend.widgets["exposure-next"].center(),
+                        );
+                        proof.comparison_step = 1;
+                        proof.ticks = 0;
+                        return;
+                    }
+                    1 => {
+                        if !frontend.preview.can_compare() {
+                            return;
+                        }
+                        let view = frontend.widgets["comparison"];
+                        click(
+                            &mut proof,
+                            &mut input,
+                            view.left_center() + egui::vec2(view.width() * 0.33, 0.),
+                        );
+                        proof.comparison_step = 2;
+                        proof.ticks = 0;
+                        return;
+                    }
+                    _ => assert!(
+                        (frontend.preview.split - 0.33).abs() < 0.02,
+                        "divider did not follow pointer"
+                    ),
+                }
             }
             let suffix = if proof.scrolled { "bottom" } else { "top" };
             snapshot(

@@ -2,8 +2,8 @@ F1 Racecraft — Linux x86-64 portable build
 
 Make the AppImage executable and open it:
 
-    chmod +x F1-Racecraft-2.0.0-linux-x86_64.AppImage
-    ./F1-Racecraft-2.0.0-linux-x86_64.AppImage
+    chmod +x F1-Racecraft-2.1.0-linux-x86_64.AppImage
+    ./F1-Racecraft-2.1.0-linux-x86_64.AppImage
 
 Only that AppImage needs to be sent to another player. It contains the game,
 GEN26, Spa, engine audio, fonts, runtime libraries

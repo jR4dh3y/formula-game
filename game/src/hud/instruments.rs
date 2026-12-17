@@ -69,8 +69,6 @@ pub(super) struct EnergyLamp {
     pub charge: f32,
     flow: Option<&'static str>,
     pub mode: racecraft_sim::hybrid::DeployMode,
-    /// Wing elements in straight mode, 0..1.
-    pub straight_mode: f32,
 }
 
 impl EnergyLamp {
@@ -103,7 +101,6 @@ impl EnergyLamp {
             } else {
                 None
             },
-            straight_mode: car.active_aero.position as f32,
         })
     }
 
@@ -1154,8 +1151,10 @@ fn gauges(hud: &Hud, style: &HudStyle, session: &Session, scale: f32) {
             (c.0 - 244. * scale, c.1 + 78. * scale),
             scale,
         );
-        wing(hud, at(0., 0.809), scale, lamp.straight_mode);
-    } else {
+    }
+    if car.spec.aero.active.is_some() {
+        wing(hud, at(0., 0.809), scale, car.active_aero.position as f32);
+    } else if car.spec.hybrid.is_none() {
         aero_lamp(
             hud,
             style,
@@ -1621,13 +1620,12 @@ pub(crate) fn energy_example(
         },
         mode,
         flow: None,
-        straight_mode: 0.,
     };
     let style = HudStyle {
         regular: FontFamily::Name("regular".into()),
         bold: FontFamily::Name("bold".into()),
     };
-    let wide = ui.available_width() >= 610.;
+    let wide = ui.available_width() >= 440.;
     let layout = if wide {
         egui::Layout::left_to_right(egui::Align::Center)
     } else {
@@ -1648,8 +1646,10 @@ pub(crate) fn energy_example(
                 finish: Finish::Digital,
             };
             energy_lcd(&hud, &style, lamp, (r.left(), r.top()), s);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(key).on_hover_text(hint);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.strong(key);
+                ui.label(egui::RichText::new(hint).size(14.));
             });
         },
     );

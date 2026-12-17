@@ -1321,6 +1321,7 @@ mod tests {
         let mut frontend = Frontend::new(&options);
         let mut session = crate::tests::session();
         let context = egui::Context::default();
+        context.set_fonts(crate::hud::fonts());
         online.prepare();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             online.join_tab(ui, &mut frontend);

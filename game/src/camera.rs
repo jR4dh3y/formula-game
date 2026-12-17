@@ -80,11 +80,22 @@ impl Tuning {
                 pitch: 8.,
                 fov: 60.,
             },
-            chase: View {
-                height: if modern { 1.29 } else { 1.65 },
-                fore_aft: if modern { -5.20 } else { -5.6 },
-                pitch: 6.9,
-                fov: 45.,
+            // Clear the upper rear element and leave the contact patches
+            // above the lower edge at rest, even before speed pullback.
+            chase: if car.eq_ignore_ascii_case("gen26") {
+                View {
+                    height: 2.4,
+                    fore_aft: -6.55,
+                    pitch: 10.6,
+                    fov: 47.5,
+                }
+            } else {
+                View {
+                    height: if modern { 1.29 } else { 1.65 },
+                    fore_aft: if modern { -5.20 } else { -5.6 },
+                    pitch: 6.9,
+                    fov: 45.,
+                }
             },
             shake: 0.25,
             horizon: 0.65,

@@ -76,6 +76,13 @@ separates the moving blades from the mainplane and endplates. The aft
 hinges lift the leading edges as **aero** increases. Keep the rear shaft
 coordinates in `REAR_WING` in millimetres after the wheelbase adjustment.
 
+[wing_travel.json](../../game/src/wing_travel.json) stores the front and rear
+opening angles in degrees for each chassis. The game applies negative local X
+rotation to the neutral meshes. Rebuild the Blender previews after changing
+these values. The GLBs can stay neutral. The body check reports vertical travel
+at the leading edge of each blade, measured 200–430 mm from the centreline.
+That distance measures blade movement. The air gap also depends on blade overlap.
+
 The lower-body fit uses 46 mm as a visual floor clearance target for the
 seven high donors. Haas and Williams keep their lower floors. The helmet
 and collar move together to clear the headrest. Rear lens tint and the

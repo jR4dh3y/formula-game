@@ -6,14 +6,14 @@ A Rust and Bevy racing game focused on GEN26 cars at Spa-Francorchamps, with con
 
 ## Download and play
 
-The [published releases](https://github.com/jR4dh3y/formula-game/releases/latest) may predate the Spa-only build. For the current terrain and GEN26 field, follow the source build instructions below.
+Download the [latest release](https://github.com/jR4dh3y/formula-game/releases/latest) for Linux or Windows. Version 2.1.0 includes Spa-Francorchamps and the GEN26 field.
 
 Linux builds require a desktop on kernel 6.1 or newer and a Vulkan-capable GPU
 with a working system driver. The Windows build requires 64-bit Windows 10/11,
 a Vulkan-capable GPU with its current driver, and 1.5 GB of temporary space.
 See [the Windows build guide](tools/package/WINDOWS.md) for launcher details.
 
-Pushing a version tag such as `v0.1.1` after updating the workspace version in
+Pushing a version tag such as `v2.1.0` after updating the workspace version in
 `Cargo.toml` automatically builds these packages and publishes them to a GitHub
 Release. The build workflow can also be run manually to produce downloadable
 workflow artifacts without publishing a release.
@@ -35,12 +35,14 @@ download with `sha256sum --check --ignore-missing SHA256SUMS`.
 - Choose Beginner, Balanced, or Unassisted driving, with separate steering, braking, traction, and stability aids.
 - Switch between cockpit, TV pod, and chase cameras, and save camera positions per car.
 - Choose digital or analog instruments, full-circuit or nearby minimaps, and graphics presets.
-- Select V6 turbo hybrid, V8, or V12 procedural engine voices and adjust the sound mix.
+- Preview and select a V6 turbo hybrid, V8, V10 or V12 engine sound and adjust the mix.
 
-Choose **Team & driver**, leave Beginner assists enabled, and
+Choose **Garage**, leave Beginner assists enabled, and
 select Start race. Hold **W** to accelerate, use **A/D** to steer and **S** to brake.
 **F** (gamepad **B**) requests overtake or boost. **H** (D-pad down) toggles harvest.
 **Esc** opens the pause menu. **C** cycles cameras and **R** recovers the car.
+
+![Race home with Spa, driver and current race settings](docs/screenshots/race-home.jpg)
 
 ## Earlier builds
 
@@ -93,11 +95,11 @@ assets/
 
 The game loads glTF directly through Bevy. Simulation coordinates are +Z forward, +Y up and +X left, in metres.
 
-Choose laps, opponents and starting position in **Race setup**. Select **Team & driver** to choose your entry and **Tyres & wings** to tune the car. Use Page Up and Page Down or the gamepad bumpers to change pages. Use `--quick-race --team ferrari --driver leclerc` to skip the menu.
+From **Race**, start immediately or select **Edit race** to change weather, laps, opponents and grid position. In **Garage**, select **Team & driver** to choose your entry and **Tyres & wings** to tune the car. **Driving** groups assists, controls and cameras. **Settings** contains the HUD, sound, graphics, image effects and benchmark. Use Page Up and Page Down or the gamepad bumpers to change pages. Use `--quick-race --team ferrari --driver leclerc` to skip the menu.
 
 ### GEN26 energy
 
-In **Battery & ERS**, select **Engine only** to give the whole offline GEN26 grid a 740 kW engine at the next race start. Active aero stays automatic. Clear the setting to restore the 390 kW engine and 350 kW MGU-K. The command-line equivalent is `--engine-only`. Online races use the shared hybrid rules.
+In **Garage → Power unit**, select **Engine only** to give the whole offline GEN26 grid a sustained 500 kW V6 and taller upper gears at the next race start. Active aero stays automatic with a smaller drag reduction in straight mode. The radial gauge shows the moving wing in both power modes. The digital display keeps its aero text. Select **Hybrid** to restore the 390 kW engine and 350 kW MGU-K. The command-line equivalent is `--engine-only`. Online races use the shared hybrid rules.
 
 | Mode | How it works |
 | --- | --- |
@@ -130,9 +132,9 @@ Sparks use high-speed kerb load or suspension/ground lag as a compression proxy;
 the sim does not expose physical plank clearance. Effects use race time and bounded
 budgets, including nearby AI. Source assets are not rewritten.
 
-**Graphics** groups settings under Image, Shadows and Track. **Image effects** contains Lens and Colour. Choose a row, then switch values below the camera view or in the dropdown. The first change freezes the old frame on the left. Drag the divider to compare, or select 2× or 4× and drag the image away from the divider to pan. Undo restores the row's original settings. Selecting a different row starts a fresh comparison.
+**Graphics** groups settings under Image, Shadows and Track. **Image effects** contains Lens and Colour. Use the arrows on a row to cycle through its values. Quick changes are grouped before rendering. The first live change freezes the old frame on the left. Texture detail applies at the next race start. Drag the divider to compare, or select 2× or 4× and drag the image away from the divider to pan. Undo restores the row's original settings. Selecting a different row starts a fresh comparison.
 
-**Compare on track** expands the same view in offline play. Choose another setting directly in the bottom bar. Keep saves the changes, and Cancel or Esc restores the settings from the moment you opened the expanded view. The preview uses the current scene. For example, pause in the cockpit to inspect the mirrors. Motion and particle effects depend on what is happening on track. Texture resolution changes may need a new race to finish applying. The command-line preset flag is `--graphics low|medium|high|ultra` (High by default).
+**Full screen** expands the same view in offline play. Choose another setting directly in the bottom bar. Keep saves the changes, and Cancel or Esc restores the settings from the moment you opened the expanded view. The preview uses the current scene. For example, pause in the cockpit to inspect the mirrors. Motion and particle effects depend on what is happening on track. Texture resolution changes may need a new race to finish applying. The command-line preset flag is `--graphics low|medium|high|ultra` (High by default).
 
 Leaving the window during a race opens the pause menu, and rendering is throttled while the window is unfocused.
 
@@ -212,15 +214,15 @@ Build that test with `cargo test --release -p f1-the-game --no-run` and use the
 printed `f1_the_game-*` executable. The replay uses real `Race::step` inputs and
 writes wheel telemetry, effect kinds and camera bounds beside the PNGs.
 
-`tools/verify_settings.sh ASSETS NEW_OUTPUT_DIRECTORY` checks all twelve solo menu
-tabs, pause and camera-editor layouts at 1920×1080, 958×1078 and 640×600. It
+`tools/verify_settings.sh ASSETS NEW_OUTPUT_DIRECTORY` checks all thirteen solo menu
+pages, pause and camera-editor layouts at 1920×1080, 958×1078 and 640×600. It
 clicks the Benchmark button on the wide layout, waits for the real child
 process and report, and checks that the original race stays paused and intact.
 
 ## Portable Linux build
 
 `CARGO_BUILD_JOBS=3 python3 tools/package/build_appimage.py` builds a single
-`dist/F1-Racecraft-2.0.0-linux-x86_64.AppImage` containing the game, GEN26,
+`dist/F1-Racecraft-2.1.0-linux-x86_64.AppImage` containing the game, GEN26,
 Spa, sound, fonts and runtime libraries. Send that file;
 players do not need Rust, the repository, separate assets or FUSE installed.
 They need an x86-64 Linux desktop (kernel 6.1+) and a working Vulkan GPU driver. The image
@@ -247,31 +249,39 @@ automatically extracts and runs when mounting is unavailable. See
 | Frame-rate readout | F3 | — |
 | Quit | Quit game in menu, or window close | Window close |
 
-There are exactly three camera modes: seated cockpit, TV pod above the driver's head, and third-person chase. Use 1 / 2 / 3, C, or the Camera page. Free look works in all three and eases back ahead when released: the chase camera swings round the car, and the cockpit view turns the driver's head, leans out to the side and, turned right round, rises over the roll hoop to see behind. F4 pauses the race with a live camera preview: adjust height, forward position, pitch, field of view, vibration and horizon stabilization. Camera adjustments persist between sessions. Camera cuts reset temporal history; chase smoothing accounts for car velocity to avoid trailing farther behind at speed. `--manual-gears` disables automatic shifting. Keyboard steering and brake pressure are smoothed; gamepad steering has a deadzone and response curve.
+There are exactly three camera modes: seated cockpit, TV pod above the driver's head, and third-person chase. Use 1 / 2 / 3, C, or the Camera page. Free look works in all three and eases back ahead when released: the chase camera swings round the car, and the cockpit view turns the driver's head, leans out to the side and, turned right round, rises over the roll hoop to see behind. F4 pauses the race with a live camera preview: adjust height, forward position, pitch, field of view, vibration and horizon stabilization. Camera adjustments persist between sessions. **Driving → Camera → Reset chase view** restores just the third-person framing for the selected car. GEN26 uses a 2.4 m camera height, 6.55 m setback, 10.6° downward pitch and 47.5° field of view. Camera cuts reset temporal history; chase smoothing accounts for car velocity to avoid trailing farther behind at speed. `--manual-gears` disables automatic shifting. Keyboard steering and brake pressure are smoothed; gamepad steering has a deadzone and response curve.
 
 The steering wheel turns with the interpolated steering angle. The player car uses a detailed cockpit and opponents use lighter models.
 
 The HUD includes the timing tower, lap times, countdown lights, race messages, shift lights, speed, pedals, tyre temperatures/wear, lock-up/sliding indicators, aero effects, minimap and results.
 
-Open **Race HUD** from the settings sidebar or the pause menu to choose between **Digital cockpit**, with illuminated segments and a neutral gear aperture, and **Analog telemetry**, with separate metal-rimmed RPM, speed, pedal and G-force instruments. Tyre temperatures and live tow/wake effects use needle gauges in both layouts. The unboxed minimap supports Full circuit and Nearby track modes. Driving-aid buttons, camera shortcut strips and map headings are omitted while racing; their settings and keyboard shortcuts remain available. The G-force plot uses one G per ring. Lap timing follows the selected instrument finish. Digital tyre wear sits beside each axle label; analog tyre temperatures appear only on the two-needle scale, with Front/Rear keys and wear below. Both layouts use live simulation data and leave the physical cockpit wheel visible.
+Open **Settings → HUD** from the menu or the pause menu to choose between **Digital cockpit**, with illuminated segments and a neutral gear aperture, and **Analog telemetry**, with separate metal-rimmed RPM, speed, pedal and G-force instruments. Tyre temperatures and live tow/wake effects use needle gauges in both layouts. The unboxed minimap supports Full circuit and Nearby track modes. Driving-aid buttons, camera shortcut strips and map headings are omitted while racing; their settings and keyboard shortcuts remain available. The G-force plot uses one G per ring. Lap timing follows the selected instrument finish. Digital tyre wear sits beside each axle label; analog tyre temperatures appear only on the two-needle scale, with Front/Rear keys and wear below. Both layouts use live simulation data and leave the physical cockpit wheel visible.
 
 The minimap setting is independent: **Full circuit** shows the whole field; **Nearby track** magnifies the road around the car with the road ahead pointing up, while compressing distant sections to keep the complete circuit visible. Neither mode uses a rectangular background or crops the track. Both choices apply immediately, survive new races, and are saved with your other preferences. Automated capture runs use the defaults and never write your preferences.
 
 ## Engine sound
 
-The engine voices are synthesized in real time from cylinder firing pulses, exhaust-pipe resonances and intake noise. GEN26 uses a V6 turbo hybrid with turbo spool, lift-off chatter and electric whine. The **Audio** settings tab also offers a Ferrari-inspired V12 voice on either car. These are stylized procedural interpretations, not recordings of specific Ferrari engines. Sound overrides map the car's idle-to-redline range onto the chosen voice without changing its physics.
+GEN26 synthesizes a 1.6-litre turbo V6 from six firing pulses per two crank revolutions. Each bank feeds the exhaust and chassis resonances. Boost, turbine damping and intake noise change with load. The electric motor follows the car's simulated MGU-K power, including energy recovery at full throttle. In engine-only mode the motor is silent. Choose a sound in **Settings → Sound**, unmute, then press **Listen to engine** for a five-second run through three gears and a lift. Selecting a voice changes only the sound.
 
-The mix adds the three nearest rivals with stereo placement, distance filtering and Doppler shift, plus tyre scrub/lock-up squeal, wind, kerb and off-road rumble, drivetrain whine and collision thumps. Cockpit and external views have different balances. A gentle presence dip, stereo-linked compression and soft limiting control harshness and leave output headroom. Saved sliders control master volume, your engine, other cars and effects. Press M to mute; pause and mute fade smoothly, and `--mute` starts muted.
+**Engine detail** adjusts your exhaust, air intake, gearbox and shifts, and V6 turbo and motor. Each slider covers 0–150%. Reset returns these layers to 100% and leaves the rest of the mix alone. Changes also apply during the preview.
+
+The engine combines live cylinder pulses with short, overlapping waveforms synchronised to the crank. The generator measures spectra at six speeds under acceleration and lift, then synthesizes eight variations for each. Source recordings are the [2026 Ferrari V6 test lap](https://www.youtube.com/watch?v=9xUfxpFn2ro), [2013 V8 onboard](https://www.youtube.com/watch?v=CeKNb8IFzTM), [Ferrari F2004 V10](https://www.youtube.com/watch?v=VrQrlzN_Teo) and [Ferrari 412 T2 V12](https://www.youtube.com/watch?v=fKw7K3d1o7Q). To regenerate the embedded banks in `game/audio/engines`, run `python3 tools/audio/build_engine_grains.py REFERENCES` with NumPy and FFmpeg installed. The directory must contain the full audio tracks named `v6.webm`, `v8.webm`, `v10.webm` and `v12.webm`. Add `--cylinders 12` to rebuild only the V12 from `v12.webm`.
+
+Upshifts briefly cut combustion. Downshifts blip the throttle. A selector click precedes the knock as torque returns. The cockpit mix brings out the intake, gearbox and tyre contact. Kerb strikes follow the side of the car that touches the kerb. The nearest three rival engines use stereo placement, distance filtering and Doppler shift. Press M to mute, or start with `--mute`.
+
+**Settings → Sound → Proximity chat** switches nearby driver clips, music and team-coloured captions on or off. **Chat volume** is saved separately. Up to four rivals talk over one another at lights out. Cars within 24 metres can trade lines when they are within 16 metres of one another. Each spoken line is restricted to the recorded driver. Changing drivers cancels active speech and queued replies, and cars without a suitable recording stay quiet. Music and commentary follow their subject, including Lawson’s song. When a rival leaves range, its queued reply is dropped. A pass, dive, contact or spin can interrupt small talk. Sainz can sing as he passes, Verstappen brings the bass-boosted Dutch anthem and a Mercedes dive or impact triggers the team anthem. Incident reactions start within 30 metres and have a 12-second cooldown per driver. Voices pan with the camera, lose treble behind you, shift pitch with relative speed and fade out by 55 metres. Only visible sources get floating text. Playback is local in multiplayer.
+
+The 17 personal MP3 clips can be rebuilt with `python tools/audio/prepare_radio.py /path/to/mp3s`. The 24 dialogue cuts use `python tools/audio/prepare_chatter.py /path/to/stems` with mono vocal WAVs named by video ID, aligned to the start of each Short. Additional driver recordings use `python tools/audio/prepare_drivers.py /path/to/videos` with local WebM files named by video ID. Only clips listed in `game/src/audio/radio.rs` are included in the game. All three tools use FFmpeg. Check recording rights before distributing a build.
 
 No external audio assets are needed by the active sound system. The previous sampled voices remain under `game/audio/reference` and `game/audio/v8` with their existing credits, but are not played. Their conversion script remains under `tools/audio/`.
 
-Export three 16-second listening demos (idle, throttle blips, acceleration, shifts and braking):
+Export four 16-second listening demos covering idle, throttle blips, acceleration, shifts and braking.
 
 ```sh
 cargo test -p f1-the-game export_engine_demos -- --ignored --nocapture
 ```
 
-This writes `f1-engine-v6-hybrid.wav`, `f1-engine-v8.wav` and `f1-engine-v12.wav` to the system temporary directory (usually `/tmp`).
+This writes `f1-engine-v6-hybrid.wav`, `f1-engine-v8.wav`, `f1-engine-v10.wav` and `f1-engine-v12.wav` to the system temporary directory (usually `/tmp`).
 
 Track and car PNG textures receive linear-light mipmaps and 16× anisotropic filtering at load time. The loader uses the glTF normal map strength and adjusts distant mipmaps to keep thin cutouts such as fences and leaves visible. Trees, seated crowds and opponent cars fade between detail levels. Temporal antialiasing stabilizes fine detail. Camera changes reset its history to avoid carrying the old view into the new one.
 
@@ -341,7 +351,7 @@ AppImages include runtime package metadata and applicable license texts; see the
 
 ### Dry weather skies
 
-Game play → Track has **Clear sky** and **Storm**. Storm darkens the sky and
+**Grid** opens from the race details and offers **Clear sky** and **Storm**. Storm darkens the sky and
 scene, with occasional lightning and delayed thunder. Both modes keep the
 track dry and leave tyre grip unchanged. Thunder uses the Sound effects and
 Master controls, follows mute, and stops while paused.
@@ -357,8 +367,8 @@ are in [game/sky/CREDITS.md](game/sky/CREDITS.md).
 Clean driving builds a points chain up to ×5. Passes use the HUD's confirmed
 position changes; tow, close racing, speed marks, clean sectors/laps and personal
 bests also score. Four quiet seconds bank the chain. Contact, recovery and leaving
-the track lose the pending chain. Finished races award XP and driver levels,
-without locking any cars or circuits. Driver records live beside preferences in
+the track lose the pending chain. Finished races add to your career score and record finishes, wins against opponents,
+and personal best laps. Existing saves retain their points and times. Driver records live beside preferences in
 `progress.json`; quick races, captures, benchmarks and `F1_SETTINGS` overrides
 never read or write records.
 

@@ -15,7 +15,12 @@ use std::{
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
+    // Preserve the score from pre-records saves.
     pub xp: u64,
+    #[serde(default)]
+    pub finishes: u64,
+    #[serde(default)]
+    pub wins: u64,
     pub best: BTreeMap<String, f64>,
 }
 impl Progress {
@@ -25,9 +30,6 @@ impl Progress {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
-    }
-    pub(crate) fn level(&self) -> u64 {
-        1 + self.xp / 2000
     }
 }
 #[derive(Clone, Default)]
@@ -458,7 +460,11 @@ pub fn update(
             ),
         ];
         run.earned = run.breakdown.iter().map(|(_, n)| n).sum();
-        run.progress.xp += run.earned;
+        run.progress.xp = run.progress.xp.saturating_add(run.earned);
+        run.progress.finishes += 1;
+        if position == 1 && session.race.entrants.len() > 1 {
+            run.progress.wins += 1;
+        }
         if available && session.race.phase == Phase::Finishing {
             let player = session.player;
             session.race.ai_takeover(player);
@@ -720,18 +726,15 @@ fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: 
                                 ui.label(format!("Laps   {} / {}", t.laps_completed, race.laps));
                             }
                             ui.label(
-                                RichText::new(format!("+{} XP", run.earned))
+                                RichText::new(format!("+{} pts", run.earned))
                                     .strong()
                                     .color(Color32::from_rgb(103, 232, 183)),
                             );
-                            if !run.show_points {
-                                ui.label(format!("Level {}", run.progress.level()));
-                            }
                         });
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut run.show_points, false, "Standings")
                                 .on_hover_text("Left arrow / LB");
-                            ui.selectable_value(&mut run.show_points, true, "Points & progress")
+                            ui.selectable_value(&mut run.show_points, true, "Race score")
                                 .on_hover_text("Right arrow / RB");
                         });
                         if let Some(error) = &run.error {
@@ -744,16 +747,10 @@ fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: 
                                 if run.show_points {
                                     crate::menu::housing().show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        let xp = run.progress.xp % 2000;
-                                        crate::hud::progress(
-                                            ui,
-                                            &format!(
-                                                "Level {}    ·    {xp} / 2000 XP",
-                                                run.progress.level()
-                                            ),
-                                            xp as f32 / 2000.,
-                                            Color32::from_rgb(103, 232, 183),
-                                        );
+                                        ui.strong(format!(
+                                            "Career score     {} pts",
+                                            run.progress.xp
+                                        ));
                                         ui.separator();
                                         for (label, n) in &run.breakdown {
                                             ui.horizontal(|ui| {
@@ -763,13 +760,13 @@ fn results(ctx: &egui::Context, run: &mut Run, session: &mut Session, frontend: 
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
-                                                        ui.strong(format!("+{n} XP"));
+                                                        ui.strong(format!("+{n} pts"));
                                                     },
                                                 );
                                             });
                                         }
                                         if !finished {
-                                            ui.label("Race XP    0");
+                                            ui.label("Race score    0");
                                         }
                                     });
                                 } else {
@@ -886,12 +883,14 @@ mod tests {
         app.update();
         let run = app.world().resource::<Run>();
         assert_eq!(run.progress.xp, earned);
+        assert_eq!(run.progress.finishes, 1);
         assert!(run.show_points && run.summary());
         assert!(app.world().resource::<Session>().paused);
         app.world_mut().resource_mut::<Run>().next = true;
         app.update();
         let run = app.world().resource::<Run>();
         assert_eq!(run.progress.xp, earned);
+        assert_eq!(run.progress.finishes, 1);
         assert_eq!(run.progress.best.values().next(), Some(&55.));
         assert!(!run.summary() && !run.show_points && run.breakdown.is_empty());
         let session = app.world().resource::<Session>();
@@ -956,7 +955,9 @@ mod tests {
         let restored: Progress = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!path.with_extension("json.tmp").exists());
-        assert_eq!(restored.level(), 3);
+        assert_eq!(restored.xp, 4300);
+        let legacy: Progress = serde_json::from_str(r#"{"xp":4300,"best":{}}"#).unwrap();
+        assert_eq!((legacy.finishes, legacy.wins), (0, 0));
         assert_eq!(restored.best["spa/rb6"], 100.);
     }
 }

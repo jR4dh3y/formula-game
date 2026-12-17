@@ -1,5 +1,6 @@
 //! Race HUD drawn through egui in Bevy.
 
+pub(crate) mod chatter;
 mod instruments;
 pub(crate) use instruments::{energy_example, progress};
 #[cfg(test)]
@@ -934,8 +935,6 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
     for (rank, &index) in race.order().iter().enumerate() {
         let entrant = &race.entrants[index];
         let mine = index == session.player;
-        // Unlit segments would ghost on a light row, so the LCD marks the
-        // player with a lit stripe instead of inverting the row.
         let digital = matches!(hud.finish, Finish::Digital);
         let inverted = mine && !digital;
         hud.fill_rect(
@@ -951,9 +950,6 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
                 smoke(185)
             },
         );
-        if mine && digital {
-            hud.fill_rect(tower_x, y, 3. * scale, row - scale, accent);
-        }
         let mine = inverted;
         let mid = y + (row - scale) * 0.5;
         let ink = if mine {
@@ -976,24 +972,18 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
             &(rank + 1).to_string(),
         );
         let identity = session.identities.get(index).and_then(Option::as_ref);
-        let team = identity.map_or(rgba(0.9, 0.75, 0.1, 1.0), |identity| {
-            let [r, g, b] = identity.primary;
-            Color::from_rgb(r, g, b)
+        let name_ink = identity.map_or(dim, |id| {
+            let [r, g, b] = id.primary;
+            // Tint the abbreviation while retaining contrast on dark team
+            // liveries and on the inverted player row.
+            Color::from_rgb(r, g, b).lerp_to_gamma(ink, if mine { 0.78 } else { 0.60 })
         });
-        hud.fill_round(
-            tower_x + 42.0 * scale,
-            y + 7.0 * scale,
-            4.0 * scale,
-            row - 14.0 * scale,
-            2.0 * scale,
-            team,
-        );
         hud.text_mid(
             &style.regular,
             20.0 * scale,
-            (tower_x + 54.0 * scale, mid),
+            (tower_x + 48.0 * scale, mid),
             Align::Left,
-            if mine { ink } else { dim },
+            name_ink,
             &identity.map_or_else(|| entrant.name.to_uppercase(), |id| id.abbr.clone()),
         );
         let gap = if rank == 0 {
@@ -1122,7 +1112,6 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
             34.0 * scale,
             WELL.gamma_multiply(fade),
         );
-        hud.fill_rect(banner_x, banner_y, 3.0 * scale, 34.0 * scale, color);
         hud.text_mid(
             &style.bold,
             font_size,
@@ -1149,18 +1138,10 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
         let top = (height * 0.18).max(280.0 * scale);
         let rows = race.entrants.len() as f32;
         housing(hud, left, top, panel_w, (96.0 + rows * 34.0) * scale, scale);
-        hud.fill_round(
-            left + 24.0 * scale,
-            top + 22.0 * scale,
-            4.0 * scale,
-            32.0 * scale,
-            2.0 * scale,
-            accent,
-        );
         hud.text(
             &style.bold,
             36.0 * scale,
-            (left + 38.0 * scale, top + 12.0 * scale),
+            (left + 24.0 * scale, top + 12.0 * scale),
             Align::Left,
             ink,
             if final_results {
@@ -1173,7 +1154,7 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
             hud,
             style,
             13.0 * scale,
-            (left + 38.0 * scale, top + 52.0 * scale),
+            (left + 24.0 * scale, top + 52.0 * scale),
             Align::Left,
             if final_results {
                 "ESC  MENU"
@@ -1201,17 +1182,7 @@ pub fn draw(hud: &mut Hud, style: &HudStyle, session: &mut Session, display: Set
             let entrant = &race.entrants[index];
             let row_y = top + (76.0 + rank as f32 * 34.0) * scale;
             let mine = index == session.player;
-            if mine {
-                hud.fill_round(
-                    left + 20.0 * scale,
-                    row_y,
-                    4.0 * scale,
-                    30.0 * scale,
-                    2.0 * scale,
-                    accent,
-                );
-            }
-            let color = if mine { ink } else { dim };
+            let color = if mine { accent } else { dim };
             let mid = row_y + 15.0 * scale;
             hud.text_mid(
                 &style.bold,

@@ -4,6 +4,7 @@
 mod benchmark;
 pub(crate) mod car_preview;
 mod compare;
+mod design;
 mod preview;
 pub(crate) use preview::TrackPreview;
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub(crate) enum Tab {
     Host,
     Room,
     Track,
+    Event,
     Car,
     Setup,
     Camera,
@@ -55,18 +57,19 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Track,
+        Self::Event,
         Self::Car,
         Self::Setup,
-        Self::Aids,
         Self::Energy,
+        Self::Aids,
         Self::Controls,
         Self::Camera,
-        Self::Graphics,
-        Self::Effects,
         Self::Hud,
         Self::Audio,
+        Self::Graphics,
+        Self::Effects,
         Self::Benchmark,
     ];
 
@@ -81,11 +84,12 @@ impl Tab {
                 } else {
                     vec![Self::Join, Self::Host]
                 };
-                tabs.extend(
-                    Self::ALL
-                        .into_iter()
-                        .filter(|tab| !matches!(tab, Self::Track | Self::Setup | Self::Benchmark)),
-                );
+                tabs.extend(Self::ALL.into_iter().filter(|tab| {
+                    !matches!(
+                        tab,
+                        Self::Track | Self::Event | Self::Setup | Self::Benchmark
+                    )
+                }));
                 tabs
             }
         }
@@ -97,6 +101,7 @@ impl Tab {
             Self::Host => "Host room",
             Self::Room => "Room",
             Self::Track => "Race setup",
+            Self::Event => "Race format",
             Self::Car => "Team & driver",
             Self::Setup => "Tyres & wings",
             Self::Camera => "Camera",
@@ -121,8 +126,6 @@ pub struct Circuit {
 
 pub struct CarChoice {
     pub id: String,
-    pub name: &'static str,
-    pub description: &'static str,
 }
 
 #[derive(Default)]
@@ -161,11 +164,7 @@ impl Catalog {
             && car.join("car.json").is_file()
             && crate::teams::Teams::load(root).is_ok()
         {
-            catalog.cars.push(CarChoice {
-                id: "gen26".into(),
-                name: "2026 active aero",
-                description: "50/50 hybrid / active wings / overtake mode",
-            });
+            catalog.cars.push(CarChoice { id: "gen26".into() });
         }
         catalog
     }
@@ -192,6 +191,7 @@ pub struct Frontend {
     pub vsync: bool,
     pub display: hud::Settings,
     pub audio: crate::audio::Settings,
+    pub(crate) audition: Option<f32>,
     /// Session-only; M toggles it in a race.
     pub muted: bool,
     pub views: std::collections::BTreeMap<String, crate::camera::Tuning>,
@@ -211,7 +211,7 @@ impl Frontend {
     pub(crate) fn cancel_compare(&mut self) -> bool {
         if let Some(state) = self.compare.take() {
             (self.graphics, self.video) = state.original;
-            self.preview.baseline = None;
+            self.preview.cancel();
             true
         } else {
             false
@@ -267,6 +267,7 @@ impl Frontend {
             vsync: prefs.vsync,
             display: prefs.display,
             audio: prefs.audio,
+            audition: None,
             muted: options.mute,
             views: prefs.views,
             store,
@@ -329,9 +330,15 @@ pub fn apply(
     >,
     online: Option<Res<crate::online::Online>>,
 ) {
-    // The benchmark window owns the GPU workload; keep the menu available
-    // without also rendering a second race behind it.
-    let layers = if frontend.benchmark.child.is_some() {
+    let editing = matches!(frontend.tab, Tab::Graphics | Tab::Effects)
+        && matches!(session.screen, Screen::Main | Screen::Paused)
+        && !frontend.pending;
+    compare::flush(&mut frontend, !editing);
+    // Only the comparison inspector needs the race scene behind the menu.
+    let opaque = matches!(session.screen, Screen::Main | Screen::Paused)
+        && !matches!(frontend.tab, Tab::Graphics | Tab::Effects)
+        && session.ready;
+    let layers = if frontend.benchmark.child.is_some() || (opaque && !frontend.pending) {
         bevy::camera::visibility::RenderLayers::none()
     } else {
         bevy::camera::visibility::RenderLayers::default()
@@ -486,30 +493,31 @@ pub fn apply(
     assets::spawn_visuals(&mut commands, &server, &options, &session);
 }
 
-pub(crate) const RED: Color32 = Color32::from_rgb(230, 35, 48);
-pub(crate) const DIM: Color32 = Color32::from_rgb(182, 190, 204);
-pub(crate) const LABEL: Color32 = Color32::from_rgb(168, 179, 197);
-pub(crate) const BACKDROP: Color32 = Color32::from_rgb(15, 20, 26);
-pub(crate) const HOUSING: Color32 = Color32::from_rgb(24, 31, 39);
-pub(crate) const HOUSING_EDGE: Color32 = Color32::from_rgb(44, 56, 69);
+pub(crate) const RED: Color32 = Color32::from_rgb(232, 22, 48);
+pub(crate) const DIM: Color32 = Color32::from_rgb(209, 216, 229);
+pub(crate) const LABEL: Color32 = Color32::from_rgb(170, 187, 211);
+pub(crate) const BACKDROP: Color32 = Color32::from_rgb(7, 11, 19);
+pub(crate) const HOUSING: Color32 = Color32::from_rgb(17, 25, 39);
+pub(crate) const HOUSING_EDGE: Color32 = Color32::from_rgb(43, 59, 82);
 pub(crate) const WELL: Color32 = Color32::from_rgb(7, 11, 16);
-pub(crate) const WELL_RIM: Color32 = Color32::from_rgb(56, 58, 64);
+pub(crate) const WELL_RIM: Color32 = Color32::from_rgb(61, 77, 99);
 
-/// Raised charcoal panel matching the race HUD's instrument housings.
 /// Full-screen loader shown from launch until the first scene is ready.
 fn launch_screen(ui: &mut egui::Ui, track: &str, textures: usize) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(BACKDROP))
         .show(ui, |ui| {
             let rect = ui.max_rect();
+            design::photo(ui, rect, Color32::from_gray(146));
+            design::shade(ui.painter(), rect, 80, 138);
             let painter = ui.painter();
             let time = ui.input(|input| input.time) as f32;
             let centre = rect.center();
             painter.text(
                 centre - egui::vec2(0., 70.),
                 egui::Align2::CENTER_CENTER,
-                "F1 Racecraft",
-                egui::FontId::proportional(54.),
+                "F1 RACECRAFT",
+                design::bold(54.),
                 Color32::WHITE,
             );
             painter.text(
@@ -560,7 +568,11 @@ pub(crate) fn housing() -> egui::Frame {
 
 /// Short inline section labels.
 pub(crate) fn section(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(15.).strong().color(LABEL));
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .font(design::bold(16.))
+            .color(LABEL),
+    );
 }
 
 /// Sizes shared by every full-screen menu, offline and online.
@@ -594,116 +606,74 @@ impl Chrome {
     }
 }
 
-/// The screen title, followed by the Solo / Multiplayer switch when `mode` is
-/// `Some((multiplayer, enabled))`. Returns the newly chosen mode on a click.
-pub(crate) fn title_bar(
+fn title_bar(
     ui: &mut egui::Ui,
     title: &str,
-    width: f32,
     mode: Option<(bool, bool)>,
-    record: &str,
+    menu: &mut Frontend,
+    nav: &[Tab],
 ) -> Option<bool> {
     let mut chosen = None;
+    let width = ui.available_width();
+    let split = width < 810.;
     ui.horizontal(|ui| {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(5., 36.)),
-            2.,
-            RED,
-        );
-        ui.add_space(10.);
-        ui.label(
-            RichText::new(title)
-                .size(if width < 700. { 20. } else { 23. })
-                .strong(),
-        );
-        if let Some((multiplayer, enabled)) = mode {
-            ui.add_space(12.);
-            chosen = mode_switch(ui, multiplayer, enabled);
+        ui.set_height(48.);
+        design::wordmark(ui, title, width < 1240.);
+        if !split {
+            ui.add_space(20.);
+            let w = ui.available_width() - if mode.is_some() { 152. } else { 0. };
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 44.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| design::navigation(ui, menu, nav),
+            );
         }
-        if width >= 970. && !record.is_empty() {
+        if let Some((multiplayer, enabled)) = mode {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(record).color(DIM).size(16.));
+                chosen = mode_switch(ui, multiplayer, enabled);
             });
         }
     });
+    if split {
+        design::navigation(ui, menu, nav);
+    }
     chosen
 }
 
-/// A two-position slider switch: a red knob slides under the active mode.
 fn mode_switch(ui: &mut egui::Ui, multiplayer: bool, enabled: bool) -> Option<bool> {
-    const LABELS: [&str; 2] = ["Solo", "Multiplayer"];
-    let font = egui::FontId::proportional(16.);
-    let widths = LABELS.map(|text| {
-        ui.fonts_mut(|f| {
-            f.layout_no_wrap(text.into(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        }) + 36.
-    });
-    let half = widths[0].max(widths[1]).max(90.);
-    let size = egui::vec2(half * 2. + 8., 38.);
-    let sense = if enabled {
-        egui::Sense::click()
+    let label = if multiplayer {
+        "GO SOLO"
     } else {
-        egui::Sense::hover()
+        "MULTIPLAYER"
     };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(response.id, multiplayer, 0.16);
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let rim = if response.hovered() && enabled {
-            Color32::from_rgb(120, 124, 134)
-        } else {
-            WELL_RIM
-        };
-        painter.rect(
-            rect,
-            6,
-            WELL,
-            egui::Stroke::new(1., rim),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(4.);
-        let knob = egui::Rect::from_min_size(
-            inner.min + egui::vec2(t * half, 0.),
-            egui::vec2(half, inner.height()),
-        );
-        let fill = if enabled {
-            RED
-        } else {
-            RED.gamma_multiply(0.55)
-        };
-        painter.rect_filled(knob, 4, fill);
-        for (i, text) in LABELS.into_iter().enumerate() {
-            let on = (i == 1) == multiplayer;
-            let centre = egui::pos2(inner.min.x + half * (i as f32 + 0.5), inner.center().y);
-            painter.text(
-                centre,
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::new(16., egui::FontFamily::Proportional),
-                if on { Color32::WHITE } else { DIM },
-            );
-        }
-    }
-    let response = if enabled {
-        response
-    } else {
-        response.on_hover_text("Leave the room to race solo")
-    };
-    if response.clicked() {
-        return Some(!multiplayer);
-    }
-    None
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new(label)
+                .font(design::bold(16.))
+                .color(Color32::WHITE),
+        )
+        .min_size(egui::vec2(138., 38.)),
+    )
+    .on_disabled_hover_text("Leave the room to race solo")
+    .clicked()
+    .then_some(!multiplayer)
 }
 
 /// Form rows keep labels, dropdowns, sliders, and value boxes on shared axes.
 pub(crate) fn setting_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+    sized_setting_row(ui, label, 44., add_control);
+}
+
+fn sized_setting_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    row_height: f32,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
     let width = ui.available_width();
+    let row_height = design::row_height(ui, row_height);
     let label_width = (width * 0.38).clamp(96., 190.);
-    let row_height = if width < 440. { 40. } else { 32. };
     let layout = if width < 300. {
         egui::Layout::top_down(egui::Align::Min)
     } else {
@@ -715,9 +685,28 @@ pub(crate) fn setting_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOn
     let background = ui.painter().add(egui::Shape::Noop);
     let response = ui.allocate_ui_with_layout(egui::vec2(width, height), layout, |row| {
         row.spacing_mut().item_spacing.x = 8.;
-        row.add_sized(
+        row.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        row.style_mut().visuals.widgets.inactive.bg_fill = Color32::WHITE;
+        row.style_mut().visuals.widgets.inactive.weak_bg_fill = HOUSING;
+        row.style_mut().visuals.selection.bg_fill = RED;
+        row.style_mut().visuals.widgets.hovered.bg_fill = DIM;
+        row.style_mut().visuals.widgets.active.bg_fill = Color32::WHITE;
+        row.spacing_mut().button_padding = egui::vec2(9., 1.);
+        row.spacing_mut().interact_size.y = 28.;
+        row.style_mut().drag_value_text_style = egui::TextStyle::Button;
+        row.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Button, design::bold(16.));
+        let (label_rect, _) = row.allocate_exact_size(
             egui::vec2(if width < 300. { width } else { label_width }, row_height),
-            egui::Label::new(RichText::new(label).color(DIM)).wrap(),
+            egui::Sense::hover(),
+        );
+        row.painter().text(
+            label_rect.left_center() + egui::vec2(12., 0.),
+            egui::Align2::LEFT_CENTER,
+            label,
+            design::bold(if label_width < 160. { 14. } else { 16. }),
+            DIM,
         );
         // egui's slider_width sizes only the rail, excluding the editable value.
         let font = row.style().drag_value_text_style.resolve(row.style());
@@ -732,14 +721,16 @@ pub(crate) fn setting_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOn
             (row.available_width() - value_width.max(96.) - row.spacing().item_spacing.x).max(0.);
         add_control(row);
     });
-    let rect = response.response.rect.expand2(egui::vec2(0., 2.));
-    let tint = if ui.rect_contains_pointer(rect) {
+    let mut rect = response.response.rect;
+    rect.max.y = rect.max.y.max(rect.min.y + height);
+    rect.max.x = rect.left() + width;
+    let tint = if ui.is_enabled() && ui.rect_contains_pointer(rect) {
         HOUSING_EDGE
     } else {
         BACKDROP
     };
     ui.painter()
-        .set(background, egui::Shape::rect_filled(rect, 2, tint));
+        .set(background, egui::Shape::rect_filled(rect, 0, tint));
     #[cfg(test)]
     assert!(
         response.response.rect.width() <= width + 0.5,
@@ -748,7 +739,6 @@ pub(crate) fn setting_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOn
     );
     #[cfg(not(test))]
     let _ = response;
-    ui.add_space(3.);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,7 +748,7 @@ pub fn ui(
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
     mut styled: Local<bool>,
-    mut warmed: Local<u8>,
+    mut warmed: Local<bool>,
     car_preview: Res<car_preview::CarPreview>,
     mut exit: MessageWriter<AppExit>,
     mut online: Option<ResMut<crate::online::Online>>,
@@ -777,9 +767,10 @@ pub fn ui(
         visuals.window_stroke = egui::Stroke::new(1.5, HOUSING_EDGE);
         visuals.extreme_bg_color = WELL;
         visuals.faint_bg_color = HOUSING;
-        visuals.selection.bg_fill = Color32::from_rgb(142, 35, 47);
+        visuals.selection.bg_fill = RED;
         visuals.selection.stroke = egui::Stroke::new(1., Color32::WHITE);
         visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.28 };
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1., WELL_RIM);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1., DIM);
         // Controls read as black inset windows; hover lifts the rim and
@@ -796,11 +787,11 @@ pub fn ui(
             widget.bg_fill = WELL;
             widget.weak_bg_fill = WELL;
             widget.bg_stroke = egui::Stroke::new(1., rim);
-            widget.corner_radius = egui::CornerRadius::same(3);
+            widget.corner_radius = egui::CornerRadius::ZERO;
             widget.expansion = 0.;
         }
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1., Color32::from_gray(225));
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(22, 23, 27);
+        visuals.widgets.hovered.weak_bg_fill = HOUSING_EDGE;
         visuals.widgets.active.bg_fill = RED;
         visuals.widgets.active.weak_bg_fill = RED;
         style.spacing.item_spacing = egui::vec2(14., 8.);
@@ -810,18 +801,17 @@ pub fn ui(
             .insert(egui::TextStyle::Body, egui::FontId::proportional(17.));
         style
             .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
+            .insert(egui::TextStyle::Button, design::bold(17.));
         context.set_theme(egui::Theme::Dark);
         context.set_style_of(egui::Theme::Dark, style);
         *styled = true;
+        // HUD font definitions become available on the next egui pass.
+        context.request_repaint();
+        return Ok(());
     }
-    // Warm both font sets: the HUD installs its definitions on the first pass.
-    // Keeping the atlas stable avoids missing glyphs on a panel's first frame.
-    if *warmed == 1 {
+    if !*warmed {
         warm_fonts(context);
-    }
-    if *warmed < 2 {
-        *warmed += 1;
+        *warmed = true;
     }
     if let Some(online) = online.as_mut() {
         online.prepare();
@@ -926,13 +916,18 @@ pub fn ui(
             .x
             .min(((size.x.min(content_max_width) - 2. * margin - 42.) / 4.).max(110.));
     }
+    let home = frontend.tab == Tab::Track;
+    design::studio(&viewport, &frontend);
     egui::Panel::bottom("settings-actions")
         .exact_size(footer_height)
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(BACKDROP)
-                .inner_margin(egui::Margin::symmetric(margin as i8, 6)),
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(
+                    margin as i8,
+                    ((footer_height - 44.) * 0.5) as i8,
+                )),
         )
         .show(&mut viewport, |ui| {
             let width = ui.available_width().min(content_max_width);
@@ -941,102 +936,130 @@ pub fn ui(
                     egui::vec2(width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("footer-scroll")
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.;
-                                    if let Some(online) = online.as_mut().filter(|o| o.active()) {
-                                        online.actions(ui, frontend.tab, &session, action);
-                                    } else {
-                                        if paused && frontend.race_started && session.ready {
-                                            let resume_button = ui.add_enabled(
-                                                frontend.benchmark.child.is_none(),
-                                                egui::Button::new(
-                                                    RichText::new(if compact_actions {
-                                                        "Resume"
-                                                    } else {
-                                                        "Resume race"
-                                                    })
-                                                    .strong(),
-                                                )
-                                                .fill(RED)
-                                                .min_size(action),
-                                            );
-                                            if resume_button.clicked() {
-                                                resume(&mut session);
-                                            }
-                                        }
-                                        let start = ui.add_enabled(
-                                            available
-                                                && !frontend.pending
-                                                && frontend.benchmark.child.is_none(),
-                                            egui::Button::new(
-                                                RichText::new(if paused {
-                                                    if compact_actions {
-                                                        "Apply & race"
-                                                    } else {
-                                                        "Race with changes"
-                                                    }
-                                                } else {
-                                                    "Start race"
-                                                })
-                                                .strong(),
-                                            )
-                                            .fill(if paused { HOUSING } else { RED })
-                                            .min_size(action),
-                                        );
-                                        #[cfg(test)]
-                                        frontend.widgets.insert("start", start.rect);
-                                        if start.clicked() {
-                                            frontend.pending = true;
-                                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.;
+                            if let Some(online) = online.as_mut().filter(|o| o.active()) {
+                                online.actions(ui, frontend.tab, &session, action);
+                            } else {
+                                if paused && frontend.race_started && session.ready {
+                                    let resume_button = ui.add_enabled(
+                                        frontend.benchmark.child.is_none(),
+                                        egui::Button::new(
+                                            RichText::new(if compact_actions {
+                                                "Resume"
+                                            } else {
+                                                "Resume race"
+                                            })
+                                            .strong(),
+                                        )
+                                        .fill(RED)
+                                        .min_size(action),
+                                    );
+                                    if resume_button.clicked() {
+                                        resume(&mut session);
                                     }
-                                    if paused {
-                                        let restart = if compact_actions {
-                                            "Restart"
+                                }
+                                let start = ui.add_enabled(
+                                    available
+                                        && !frontend.pending
+                                        && frontend.benchmark.child.is_none(),
+                                    egui::Button::new(
+                                        RichText::new(if paused {
+                                            if compact_actions {
+                                                "Apply & race"
+                                            } else {
+                                                "Race with changes"
+                                            }
                                         } else {
-                                            "Restart race"
-                                        };
-                                        if ui
-                                            .add_enabled(
-                                                frontend.benchmark.child.is_none(),
-                                                egui::Button::new(restart).min_size(action),
-                                            )
-                                            .clicked()
-                                        {
-                                            run.restart = true;
-                                        }
-                                        let back =
-                                            ui.add(egui::Button::new("Main menu").min_size(action));
-                                        #[cfg(test)]
-                                        frontend.widgets.insert("back-to-menu", back.rect);
-                                        if back.clicked() {
-                                            frontend.leave_race(&mut session);
-                                        }
-                                    } else {
-                                        let quit = ui.add(
-                                            egui::Button::new(RichText::new("Quit game").strong())
-                                                .fill(HOUSING)
-                                                .min_size(action),
+                                            "START RACE"
+                                        })
+                                        .italics()
+                                        .font(design::bold(if compact_actions { 16. } else { 20. }))
+                                        .color(Color32::WHITE),
+                                    )
+                                    .stroke(egui::Stroke::NONE)
+                                    .fill(if paused { HOUSING } else { RED })
+                                    .min_size(action),
+                                );
+                                #[cfg(test)]
+                                frontend.widgets.insert("start", start.rect);
+                                if start.clicked() {
+                                    frontend.pending = true;
+                                }
+                            }
+                            if paused {
+                                let restart = if compact_actions {
+                                    "Restart"
+                                } else {
+                                    "Restart race"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        frontend.benchmark.child.is_none(),
+                                        egui::Button::new(restart).min_size(action),
+                                    )
+                                    .clicked()
+                                {
+                                    run.restart = true;
+                                }
+                                let back = ui.add(egui::Button::new("Main menu").min_size(action));
+                                #[cfg(test)]
+                                frontend.widgets.insert("back-to-menu", back.rect);
+                                if back.clicked() {
+                                    frontend.leave_race(&mut session);
+                                }
+                            } else {
+                                if !multiplayer {
+                                    if size.x >= 970. {
+                                        let key = format!(
+                                            "{}/{}",
+                                            frontend.draft.track, frontend.draft.car
                                         );
-                                        if quit.clicked() {
-                                            if let Some(child) = frontend.benchmark.child.as_mut() {
-                                                let _ = child.kill();
-                                                let _ = child.wait();
-                                            }
-                                            exit.write(AppExit::Success);
-                                        }
+                                        let best = run
+                                            .progress
+                                            .best
+                                            .get(&key)
+                                            .map(|t| crate::hud::format_time(*t));
+                                        ui.add_space(24.);
+                                        design::record(ui, &run.progress, best);
                                     }
-                                });
-                            });
+                                    ui.add_space(
+                                        (ui.available_size_before_wrap().x - action.x - 1.).max(0.),
+                                    );
+                                }
+                                let quit = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(if home || multiplayer {
+                                            "QUIT GAME"
+                                        } else {
+                                            "BACK"
+                                        })
+                                        .font(design::bold(15.))
+                                        .color(DIM),
+                                    )
+                                    .frame(false)
+                                    .min_size(action),
+                                );
+                                #[cfg(test)]
+                                frontend.widgets.insert("quit", quit.rect);
+                                if quit.clicked() && !home && !multiplayer {
+                                    frontend.tab = Tab::Track;
+                                } else if quit.clicked() {
+                                    if let Some(child) = frontend.benchmark.child.as_mut() {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                    }
+                                    exit.write(AppExit::Success);
+                                }
+                            }
+                        });
                     },
                 );
             });
         });
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BACKDROP).inner_margin(margin as i8))
+        .frame(egui::Frame::new().inner_margin(margin as i8))
         .show(&mut viewport, |ui| {
             let width = ui.available_width().min(content_max_width);
             ui.vertical_centered(|ui| {
@@ -1051,25 +1074,9 @@ pub fn ui(
                         };
                         let title = if multiplayer { "F1 Racecraft" } else { title };
                         let toggle = online.as_ref().map(|o| (multiplayer, !o.in_room()));
-                        let record = if multiplayer {
-                            String::new()
-                        } else {
-                            let mut record = format!(
-                                "Level {}    ·    {} / 2000 XP",
-                                run.progress.level(),
-                                run.progress.xp % 2000
-                            );
-                            let key = format!("{}/{}", frontend.draft.track, frontend.draft.car);
-                            if let Some(best) = run.progress.best.get(&key) {
-                                record.push_str(&format!(
-                                    "     ·     Best lap  {}",
-                                    crate::hud::format_time(*best)
-                                ));
-                            }
-                            record
-                        };
+
                         if let (Some(choice), Some(online)) = (
-                            title_bar(ui, title, size.x, toggle, &record),
+                            title_bar(ui, title, toggle, &mut frontend, &nav),
                             online.as_mut(),
                         ) {
                             if choice {
@@ -1090,121 +1097,28 @@ pub fn ui(
                         if let Some(online) = online.as_ref().filter(|_| frontend.tab == Tab::Room)
                         {
                             let (room, status) = online.heading(frontend.tab);
-                            ui.label(format!("{room}    ·    {status}"));
+                            ui.horizontal(|ui| {
+                                ui.strong(room);
+                                ui.label(status);
+                            });
                         }
-                        let pane_height = (ui.available_height() - 22.).max(100.);
-                        let body = housing().inner_margin(10).show(ui, |ui| {
-                            let compact_navigation =
-                                ui.available_width() < 815. || pane_height < 440.;
-                            if compact_navigation {
-                                #[cfg(test)]
-                                {
-                                    frontend.widgets.remove("settings-navigation-popup");
-                                }
-                                #[cfg(test)]
-                                for &tab in &nav {
-                                    frontend.widgets.remove(tab.label());
-                                }
-                                let navigation = egui::ComboBox::from_id_salt("settings-page")
-                                    .width(ui.available_width())
-                                    .height(400.)
-                                    .selected_text(frontend.tab.label())
-                                    .show_ui(ui, |ui| {
-                                        #[cfg(test)]
-                                        frontend
-                                            .widgets
-                                            .insert("settings-navigation-popup", ui.clip_rect());
-                                        for &tab in &nav {
-                                            let selected = tab == frontend.tab;
-                                            let response =
-                                                ui.selectable_label(selected, tab.label());
-                                            if response.clicked() && !selected {
-                                                frontend.tab = tab;
-                                            }
-                                            #[cfg(test)]
-                                            frontend.widgets.insert(tab.label(), response.rect);
-                                            #[cfg(not(test))]
-                                            let _ = response;
-                                        }
-                                    });
-                                #[cfg(test)]
-                                frontend
-                                    .widgets
-                                    .insert("settings-navigation", navigation.response.rect);
-                                #[cfg(not(test))]
-                                let _ = navigation;
-                                ui.separator();
-                                let page_height = (ui.available_height() - 4.).max(20.);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), page_height),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        render_settings_page(
-                                            ui,
-                                            &mut frontend,
-                                            &mut session,
-                                            size,
-                                            context.pixels_per_point(),
-                                            &car_preview,
-                                            online.as_deref_mut(),
-                                        );
-                                    },
-                                );
-                            } else {
-                                let nav_width = (ui.available_width() * 0.15).clamp(176., 206.);
-                                let nav_button_height =
-                                    ((pane_height - 114.) / nav.len() as f32).clamp(22., 43.);
-                                ui.horizontal_top(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(nav_width, pane_height),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.y = 3.;
-                                            ui.spacing_mut().button_padding = egui::vec2(7., 2.);
-                                            for &tab in &nav {
-                                                if matches!(tab, Tab::Aids | Tab::Graphics) {
-                                                    ui.add_space(6.);
-                                                    ui.separator();
-                                                }
-                                                let selected = tab == frontend.tab;
-                                                let label = tab.label();
-                                                let response = choice_row(
-                                                    ui,
-                                                    label,
-                                                    selected,
-                                                    nav_button_height,
-                                                );
-                                                if response.clicked() && !selected {
-                                                    frontend.tab = tab;
-                                                }
-                                                #[cfg(test)]
-                                                frontend.widgets.insert(label, response.rect);
-                                            }
-                                        },
-                                    );
-                                    ui.separator();
-                                    ui.add_space(6.);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.;
-                                        let page_height = (ui.available_height() - 4.).max(20.);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(ui.available_width(), page_height),
-                                            egui::Layout::top_down(egui::Align::Min),
-                                            |ui| {
-                                                render_settings_page(
-                                                    ui,
-                                                    &mut frontend,
-                                                    &mut session,
-                                                    size,
-                                                    context.pixels_per_point(),
-                                                    &car_preview,
-                                                    online.as_deref_mut(),
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
-                            }
+                        design::pages(ui, &mut frontend, &nav);
+                        ui.add_space(if size.y < 640. {
+                            3.
+                        } else {
+                            12. + ((size.y - 760.) * 0.1).clamp(0., 32.)
+                        });
+                        let body = ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.;
+                            render_settings_page(
+                                ui,
+                                &mut frontend,
+                                &mut session,
+                                size,
+                                context.pixels_per_point(),
+                                &car_preview,
+                                online.as_deref_mut(),
+                            );
                         });
                         #[cfg(test)]
                         frontend.widgets.insert("settings-body", body.response.rect);
@@ -1260,48 +1174,31 @@ fn render_settings_page(
                     online.room_tab(ui, frontend, session);
                 }
             }
-            Tab::Track => page(ui, |ui, part| match part {
+            Tab::Track => design::home(ui, frontend),
+            Tab::Event => page(ui, |ui, part| match part {
                 Part::Settings => selection(ui, &frontend.catalog, &mut frontend.draft),
                 Part::Preview => {
                     track_preview(ui, &frontend.catalog, &frontend.draft);
                     let draft = &frontend.draft;
                     if let Ok((team, driver)) = frontend.teams.selection(&draft.team, &draft.driver) {
-                        ui.add_space(5.);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{}    ·    #{} {}", team.short, driver.number, driver.name));
-                            if ui.link("Change driver").clicked() {
-                                frontend.tab = Tab::Car;
-                            }
-                        });
+                        let name = format!("#{}   {}       {}", driver.number, driver.name, team.short);
+                        if choice_row(ui, &name, false, 42.).clicked() {
+                            frontend.tab = Tab::Car;
+                        }
                     }
-                    let laps = if draft.laps == 1 { "lap" } else { "laps" };
-                    let grid = if draft.opponents == 0 {
-                        "Solo run".to_owned()
-                    } else {
-                        format!("{} cars    /    Starting P{}", draft.opponents + 1, draft.grid_slot)
-                    };
-                    ui.colored_label(DIM, format!("{} {laps}    /    {grid}", draft.laps));
                 },
             }),
             Tab::Car => {
                 let editable = !online.as_ref().is_some_and(|o| o.in_room());
                 ui.add_enabled_ui(editable, |ui| {
                     car_driver_page(ui, frontend, car_preview);
-                    ui.add_space(16.);
-                    ui.separator();
-                    car_model_choice(ui, frontend);
                 });
                 if !editable {
                     ui.label("Your room has assigned this car and driver. Leave the room to change them.");
                 }
             }
-            Tab::Setup => setup_choice(ui, frontend),
+            Tab::Setup => garage(ui, car_preview, |ui| setup_choice(ui, frontend)),
             Tab::Aids => {
-                ui.checkbox(
-                    &mut frontend.rewind,
-                    "Rewind  ·  Z / right stick",
-                );
                 let presets = aids_panel(ui, frontend);
                 #[cfg(test)]
                 for (name, rect) in ["beginner", "balanced", "unassisted"]
@@ -1313,7 +1210,7 @@ fn render_settings_page(
                 #[cfg(not(test))]
                 let _ = presets;
             }
-            Tab::Camera => camera_panel(ui, &mut frontend.draft.camera, session),
+            Tab::Camera => camera_panel(ui, frontend, session),
             Tab::Controls => controls_panel(ui),
             Tab::Energy => energy_page(ui, frontend, online.as_ref().is_some_and(|o| o.active())),
             Tab::Graphics | Tab::Effects => compare::panel(ui, frontend, session, online.as_ref().is_some_and(|o| o.active())),
@@ -1354,20 +1251,24 @@ fn page(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Part)) {
 
 fn selection(ui: &mut egui::Ui, catalog: &Catalog, draft: &mut Options) {
     if let [track] = catalog.circuits.as_slice() {
-        ui.label(RichText::new(&track.name).size(22.).strong());
+        ui.label(
+            RichText::new(track.name.to_uppercase())
+                .font(design::bold(27.))
+                .italics()
+                .color(Color32::WHITE),
+        );
         if let Some(reason) = &track.unavailable {
             ui.colored_label(Color32::LIGHT_RED, reason);
         }
     } else {
         circuit_choice(ui, catalog, draft);
     }
-    ui.separator();
+    ui.add_space(10.);
     setting_row(ui, "Weather", |ui| {
         for weather in crate::sky::Weather::ALL {
             ui.selectable_value(&mut draft.weather, weather, weather.label());
         }
     });
-    ui.separator();
     selection_rest(ui, draft);
 }
 
@@ -1468,58 +1369,39 @@ pub(crate) fn ai_style_choice(ui: &mut egui::Ui, style: &mut racecraft_sim::AiSt
     });
 }
 
-/// Car model.
-fn car_model_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
-    if let Some(car) = frontend.catalog.cars.first() {
-        ui.label(car.name).on_hover_text(car.description);
-    }
-}
-
 /// Tyres and wings.
 fn setup_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     let draft = &mut frontend.draft;
-    setting_row(ui, "Tyre compound", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (compound, label) in [
-                (Compound::Soft, "Soft"),
-                (Compound::Medium, "Medium"),
-                (Compound::Hard, "Hard"),
-            ] {
-                ui.selectable_value(&mut draft.setup.compound, compound, label)
-                    .on_hover_text(match compound {
-                        Compound::Soft => "Most grip, fastest wear",
-                        Compound::Medium => "Balanced grip and wear",
-                        Compound::Hard => "Less grip, longest life",
-                    });
+    section(ui, "Tyre compound");
+    ui.columns(3, |columns| {
+        for (ui, (compound, label, hint, color)) in columns.iter_mut().zip([
+            (Compound::Soft, "Soft", "Fastest wear", RED),
+            (
+                Compound::Medium,
+                "Medium",
+                "Balanced",
+                Color32::from_rgb(255, 209, 43),
+            ),
+            (Compound::Hard, "Hard", "Longest life", Color32::WHITE),
+        ]) {
+            let response = design::tyre(ui, label, hint, color, draft.setup.compound == compound);
+            if response.clicked() {
+                draft.setup.compound = compound;
             }
-        });
+        }
     });
-    if ui.available_width() >= 720. {
-        ui.columns(2, |columns| {
-            setting_row(&mut columns[0], "Front wing", |ui| {
-                ui.add_sized(
-                    egui::vec2(ui.available_width(), 28.),
-                    egui::Slider::new(&mut draft.setup.front_wing, 0.0..=10.0).step_by(1.),
-                );
-            });
-            setting_row(&mut columns[1], "Rear wing", |ui| {
-                ui.add_sized(
-                    egui::vec2(ui.available_width(), 28.),
-                    egui::Slider::new(&mut draft.setup.rear_wing, 0.0..=10.0).step_by(1.),
-                );
-            });
-        });
-    } else {
-        setting_row(ui, "Front wing", |ui| {
+    ui.add_space(16.);
+    section(ui, "Aero balance");
+    for (label, value) in [
+        ("Front wing", &mut draft.setup.front_wing),
+        ("Rear wing", &mut draft.setup.rear_wing),
+    ] {
+        setting_row(ui, label, |ui| {
             ui.add_sized(
                 egui::vec2(ui.available_width(), 28.),
-                egui::Slider::new(&mut draft.setup.front_wing, 0.0..=10.0).step_by(1.),
-            );
-        });
-        setting_row(ui, "Rear wing", |ui| {
-            ui.add_sized(
-                egui::vec2(ui.available_width(), 28.),
-                egui::Slider::new(&mut draft.setup.rear_wing, 0.0..=10.0).step_by(1.),
+                egui::Slider::new(value, 0.0..=10.0)
+                    .step_by(1.)
+                    .fixed_decimals(0),
             );
         });
     }
@@ -1530,7 +1412,7 @@ fn setup_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     }
 }
 
-/// Team and driver choices use the roster names, without color swatches.
+/// Use the short team name so both columns fit alongside the preview.
 fn driver_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     let draft = &mut frontend.draft;
     let teams = &frontend.teams;
@@ -1538,7 +1420,8 @@ fn driver_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     ui.columns(2, |columns| {
         for (index, team) in teams.teams.iter().enumerate() {
             let column = &mut columns[index % 2];
-            let response = choice_row(column, &team.name, draft.team == team.id, 36.);
+            let response = choice_row(column, &team.short, draft.team == team.id, 32.)
+                .on_hover_text(&team.name);
             #[cfg(test)]
             if team.id == "ferrari" {
                 frontend.widgets.insert("team-ferrari", response.rect);
@@ -1551,61 +1434,74 @@ fn driver_choice(ui: &mut egui::Ui, frontend: &mut Frontend) {
     ui.add_space(16.);
     section(ui, "Driver");
     if let Some(team) = teams.teams.iter().find(|team| team.id == draft.team) {
-        ui.horizontal_wrapped(|ui| {
-            for driver in &team.drivers {
-                ui.selectable_value(
-                    &mut draft.driver,
-                    driver.id.clone(),
-                    format!("#{}  {}", driver.number, driver.name),
-                );
+        for driver in &team.drivers {
+            if choice_row(
+                ui,
+                &format!("{:02}     {}", driver.number, driver.name),
+                driver.id == draft.driver,
+                39.,
+            )
+            .clicked()
+            {
+                draft.driver.clone_from(&driver.id);
             }
-        });
+        }
     } else {
         ui.label("No team available. Check the car assets.");
     }
 }
 
-/// The car owns most of the page; selectors stay beside it or stack below.
-fn car_driver_page(ui: &mut egui::Ui, frontend: &mut Frontend, preview: &car_preview::CarPreview) {
-    let identity = frontend
-        .teams
-        .selection(&frontend.draft.team, &frontend.draft.driver)
-        .ok();
-    if let Some((team, driver)) = identity {
-        ui.strong(format!(
-            "#{}  {}    ·    {}",
-            driver.number, driver.name, team.name
-        ));
-    } else if let Some(car) = frontend
-        .catalog
-        .cars
-        .iter()
-        .find(|car| car.id == frontend.draft.car)
-    {
-        ui.heading(car.name);
-    }
-    ui.add_space(12.);
+fn garage(
+    ui: &mut egui::Ui,
+    preview: &car_preview::CarPreview,
+    controls: impl FnOnce(&mut egui::Ui),
+) {
     let width = ui.available_width();
-    if width >= 900. {
-        let preview_width = (width - 24.) * 0.64;
+    let height = ui.available_height();
+    if width >= 830. {
+        let stage = (width * 0.61).min(width - 375.);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(preview_width, 0.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| preview.show(ui),
+                egui::vec2(stage, height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    preview.show(ui);
+                },
             );
-            ui.add_space(16.);
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 0.),
+                egui::vec2(ui.available_width(), height),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| driver_choice(ui, frontend),
+                controls,
             );
         });
     } else {
         preview.show(ui);
-        ui.add_space(16.);
-        driver_choice(ui, frontend);
+        ui.add_space(10.);
+        controls(ui);
     }
+}
+
+fn car_driver_page(ui: &mut egui::Ui, frontend: &mut Frontend, preview: &car_preview::CarPreview) {
+    if let Ok((team, driver)) = frontend
+        .teams
+        .selection(&frontend.draft.team, &frontend.draft.driver)
+    {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{:02}    {}",
+                    driver.number,
+                    driver.name.to_uppercase()
+                ))
+                .font(design::bold(26.))
+                .italics()
+                .color(Color32::WHITE),
+            );
+            ui.label(RichText::new(&team.name).size(18.).color(DIM));
+        });
+    }
+    ui.add_space(8.);
+    garage(ui, preview, |ui| driver_choice(ui, frontend));
 }
 
 fn select_team(draft: &mut Options, team: &crate::teams::Team) {
@@ -1627,10 +1523,11 @@ fn track_preview(ui: &mut egui::Ui, catalog: &Catalog, draft: &Options) {
     let width = ui.available_width();
     let height = (width * 0.49).clamp(160., 340.);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 6., WELL);
+    design::photo(ui, rect, Color32::from_rgb(102, 121, 149));
+    design::shade(ui.painter(), rect, 92, 142);
     ui.painter().rect_stroke(
         rect,
-        6.,
+        0.,
         egui::Stroke::new(1., WELL_RIM),
         egui::StrokeKind::Inside,
     );
@@ -1672,82 +1569,69 @@ fn track_preview(ui: &mut egui::Ui, catalog: &Catalog, draft: &Options) {
 
 fn aids_panel(ui: &mut egui::Ui, frontend: &mut Frontend) -> [egui::Rect; 3] {
     let aids = &mut frontend.aids;
-    let presets = ui
-        .horizontal_wrapped(|ui| {
-            let beginner = ui.button("Beginner");
-            if beginner.clicked() {
-                frontend.corner_braking = 1.;
-                frontend.show_racing_line = true;
-                *aids = Assists {
-                    steering: 1.,
-                    braking: 1.,
-                    traction: 1.,
-                    stability: 1.,
-                    automatic_gears: true,
-                    // A mode, not an aid: presets leave it alone.
-                    drs_anywhere: aids.drs_anywhere,
-                    auto_drs: true,
-                };
+    let presets = [
+        ("Beginner", 1., 1., true),
+        ("Balanced", 0.5, 0.6, true),
+        ("Unassisted", 0., 0., false),
+    ];
+    let mut buttons = [egui::Rect::NOTHING; 3];
+    section(ui, "Assist preset");
+    ui.columns(3, |columns| {
+        for (i, (name, steering, braking, auto)) in presets.into_iter().enumerate() {
+            let target = Assists {
+                steering,
+                braking,
+                traction: braking,
+                stability: steering,
+                automatic_gears: auto,
+                drs_anywhere: aids.drs_anywhere,
+                auto_drs: auto,
+            };
+            let active = *aids == target
+                && frontend.corner_braking == braking
+                && frontend.show_racing_line == auto;
+            let column = &mut columns[i];
+            let button = choice_row(column, name, active, 52.);
+            if column.available_width() >= 270. {
+                let detail = [
+                    "Full assistance",
+                    "Steering and braking support",
+                    "Manual gears and braking",
+                ][i];
+                column.painter().text(
+                    button.rect.right_center() - egui::vec2(12., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    detail,
+                    design::bold(14.),
+                    LABEL,
+                );
             }
-            let balanced = ui.button("Balanced");
-            if balanced.clicked() {
-                frontend.corner_braking = 0.6;
-                frontend.show_racing_line = true;
-                *aids = Assists {
-                    // The whole steering filter and no line guidance.
-                    steering: 0.5,
-                    braking: 0.6,
-                    traction: 0.6,
-                    stability: 0.5,
-                    automatic_gears: true,
-                    // A mode, not an aid: presets leave it alone.
-                    drs_anywhere: aids.drs_anywhere,
-                    auto_drs: true,
-                };
+            buttons[i] = button.rect;
+            if button.clicked() {
+                *aids = target;
+                frontend.corner_braking = braking;
+                frontend.show_racing_line = auto;
             }
-            let unassisted = ui.button("Unassisted");
-            if unassisted.clicked() {
-                frontend.corner_braking = 0.;
-                frontend.show_racing_line = false;
-                *aids = Assists {
-                    steering: 0.,
-                    braking: 0.,
-                    traction: 0.,
-                    stability: 0.,
-                    automatic_gears: false,
-                    // A mode, not an aid: presets leave it alone.
-                    drs_anywhere: aids.drs_anywhere,
-                    auto_drs: false,
-                };
-            }
-            [beginner.rect, balanced.rect, unassisted.rect]
-        })
-        .inner;
-    ui.separator();
-    setting_row(ui, "Automatic gears", |ui| {
-        ui.checkbox(&mut aids.automatic_gears, "Enabled")
-            .on_hover_text("Manual shifts: E / Shift up, Q / Ctrl down.");
+        }
     });
-    setting_row(ui, "Racing line", |ui| {
-        ui.checkbox(&mut frontend.show_racing_line, "Enabled");
+    ui.add_space(20.);
+    let count = if ui.available_width() >= 750. { 2 } else { 1 };
+    ui.columns(count, |columns| {
+        let left = &mut columns[0];
+        section(left, "Driving guidance");
+        design::switch(left, "Automatic gears", &mut aids.automatic_gears)
+            .on_hover_text("Manual shifts use E and Q.");
+        design::switch(left, "Racing line", &mut frontend.show_racing_line);
+        design::switch(left, "Rewind", &mut frontend.rewind)
+            .on_hover_text("Hold Z or press the right stick.");
+        corner_braking_slider(left, &mut frontend.corner_braking);
+        let right = &mut columns[count - 1];
+        if count == 1 {
+            right.add_space(14.);
+        }
+        car_control_sliders(right, aids);
     });
-    if ui.link("Battery and overtake settings").clicked() {
-        frontend.tab = Tab::Energy;
-    }
-    ui.add_space(6.);
-    if ui.available_width() >= 760. {
-        ui.columns(2, |columns| {
-            section(&mut columns[0], "Driving guidance");
-            corner_braking_slider(&mut columns[0], &mut frontend.corner_braking);
-            car_control_sliders(&mut columns[1], aids);
-        });
-    } else {
-        section(ui, "Driving guidance");
-        corner_braking_slider(ui, &mut frontend.corner_braking);
-        ui.add_space(8.);
-        car_control_sliders(ui, aids);
-    }
-    presets
+    buttons
 }
 
 fn corner_braking_slider(ui: &mut egui::Ui, value: &mut f64) {
@@ -1834,7 +1718,7 @@ fn camera_editor(viewport: &egui::Ui, session: &mut Session, car: &str) {
                         } else {
                             -1.5..=0.7
                         };
-                        setting_row(ui, "Forward / back", |ui| {
+                        setting_row(ui, "Longitudinal", |ui| {
                             ui.add_sized(
                                 egui::vec2(ui.available_width(), 28.),
                                 egui::Slider::new(&mut view.fore_aft, range),
@@ -1876,11 +1760,9 @@ fn camera_editor(viewport: &egui::Ui, session: &mut Session, car: &str) {
                         ui.separator();
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new("Done / resume  F4 or Esc").strong(),
-                                )
-                                .fill(RED)
-                                .min_size(egui::vec2(ui.available_width(), 36.)),
+                                egui::Button::new(RichText::new("Resume  [F4 or Esc]").strong())
+                                    .fill(RED)
+                                    .min_size(egui::vec2(ui.available_width(), 36.)),
                             )
                             .clicked()
                         {
@@ -1935,18 +1817,75 @@ fn reset_image_effects(video: &mut crate::graphics::Video) {
     video.focus_distance = base.focus_distance;
     video.haze = base.haze;
 }
+fn volume_row(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32) {
+    sized_setting_row(ui, label, 39., |ui| {
+        ui.add_sized(
+            egui::vec2(ui.available_width(), 28.),
+            egui::Slider::new(value, 0.0..=max)
+                .custom_formatter(|value, _| format!("{:.0}%", value * 100.)),
+        );
+    });
+}
+
 fn audio_panel(ui: &mut egui::Ui, frontend: &mut Frontend) {
-    let column_count = if ui.available_width() >= 560. { 2 } else { 1 };
+    let column_count = if ui.available_width() >= 616. { 2 } else { 1 };
+    ui.spacing_mut().item_spacing.y = 3.;
     ui.columns(column_count, |columns| {
         let ui = &mut columns[0];
         section(ui, "Engine sound");
         ui.add_space(6.);
         for choice in crate::audio::EngineChoice::ALL {
-            let _response = ui.radio_value(&mut frontend.audio.engine, choice, choice.label());
+            let _response = choice_row(ui, choice.label(), frontend.audio.engine == choice, 42.);
+            if ui.available_width() > 375. {
+                let detail = match choice {
+                    crate::audio::EngineChoice::MatchCar => "GEN26",
+                    crate::audio::EngineChoice::V6Hybrid => "2026",
+                    _ => choice.description(),
+                };
+                ui.painter().text(
+                    _response.rect.right_center() - egui::vec2(14., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    detail,
+                    design::bold(15.),
+                    LABEL,
+                );
+            }
+            if _response.clicked() {
+                frontend.audio.engine = choice;
+                if frontend.audition.is_some() {
+                    frontend.audition = Some(0.);
+                }
+            }
             #[cfg(test)]
             frontend.widgets.insert(choice.label(), _response.rect);
             _response.on_hover_text(choice.description());
         }
+        ui.add_space(6.);
+        let previewing = frontend.audition.is_some();
+        let label = if previewing {
+            "Stop preview"
+        } else {
+            "Listen to engine"
+        };
+        if ui
+            .add_enabled(
+                !frontend.muted,
+                egui::Button::new(label)
+                    .min_size(egui::vec2(174., 38.))
+                    .fill(HOUSING_EDGE),
+            )
+            .on_disabled_hover_text("Unmute to listen")
+            .clicked()
+        {
+            frontend.audition = (!previewing).then_some(0.);
+        }
+        ui.add_space(10.);
+        section(ui, "Driver chatter");
+        let toggle = design::switch(ui, "Proximity chat", &mut frontend.audio.proximity_chat);
+        #[cfg(test)]
+        frontend.widgets.insert("prox-toggle", toggle.rect);
+        toggle.on_hover_text("Nearby drivers’ voices, music and captions. Keeps your chat volume.");
+        volume_row(ui, "Chat volume", &mut frontend.audio.radio, 1.);
         let ui = &mut columns[column_count - 1];
         if column_count == 1 {
             ui.add_space(16.);
@@ -1960,17 +1899,31 @@ fn audio_panel(ui: &mut egui::Ui, frontend: &mut Frontend) {
             (&mut audio.opponents, "Other cars"),
             (&mut audio.effects, "Tyres, wind & kerbs"),
         ] {
-            setting_row(ui, label, |ui| {
-                ui.add_sized(
-                    egui::vec2(ui.available_width(), 28.),
-                    egui::Slider::new(value, 0.0..=1.0)
-                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.)),
-                );
-            });
+            volume_row(ui, label, value, 1.);
         }
-        setting_row(ui, "Audio", |ui| {
-            ui.checkbox(&mut frontend.muted, "Mute  ·  M");
+        design::switch(ui, "Mute", &mut frontend.muted).on_hover_text("Press M to mute all audio.");
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            section(ui, "Engine detail");
+            if ui.small_button("Reset").clicked() {
+                audio.exhaust = 1.;
+                audio.intake = 1.;
+                audio.gearbox = 1.;
+                audio.turbo = 1.;
+            }
         });
+        volume_row(ui, "Exhaust", &mut audio.exhaust, 1.5);
+        volume_row(ui, "Air intake", &mut audio.intake, 1.5);
+        volume_row(ui, "Gearbox & shifts", &mut audio.gearbox, 1.5);
+        let hybrid = matches!(
+            audio.engine,
+            crate::audio::EngineChoice::V6Hybrid | crate::audio::EngineChoice::MatchCar
+        );
+        ui.add_enabled_ui(hybrid, |ui| {
+            volume_row(ui, "Turbo & motor", &mut audio.turbo, 1.5)
+        })
+        .response
+        .on_disabled_hover_text("Only available with the hybrid V6");
     });
 }
 
@@ -2041,9 +1994,10 @@ fn display_panel(ui: &mut egui::Ui, frontend: &mut Frontend, session: &Session) 
     });
 }
 
-/// Navigation, HUD choices and camera modes share a single selection marker.
+/// Shared selection row for team, camera, HUD and sound choices.
 fn choice_row(ui: &mut egui::Ui, title: &str, selected: bool, height: f32) -> egui::Response {
     let width = ui.available_width();
+    let height = design::row_height(ui, height);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -2057,23 +2011,22 @@ fn choice_row(ui: &mut egui::Ui, title: &str, selected: bool, height: f32) -> eg
     let painter = ui.painter_at(rect);
     painter.rect_filled(
         rect,
-        2,
-        if focus {
-            Color32::from_rgb(58, 69, 81)
+        0,
+        if selected && focus {
+            Color32::from_rgb(75, 94, 120)
         } else if selected {
+            Color32::from_rgb(47, 64, 86)
+        } else if focus {
             HOUSING_EDGE
         } else {
             BACKDROP
         },
     );
-    if selected {
-        painter.vline(rect.left() + 2., rect.y_range(), egui::Stroke::new(4., RED));
-    }
     painter.text(
         rect.left_center() + egui::vec2(15., 0.),
         egui::Align2::LEFT_CENTER,
         title,
-        egui::FontId::proportional(17.),
+        design::bold(17.),
         if selected || focus {
             Color32::WHITE
         } else {
@@ -2092,145 +2045,184 @@ fn option_card(
     choice_row(ui, title, selected, 48.).on_hover_text(description)
 }
 
-fn camera_panel(ui: &mut egui::Ui, selected: &mut Mode, session: &mut Session) {
-    let descriptions = [
-        "Wheel and instruments view.",
-        "Broadcast camera above the track.",
-        "Wide view behind the car.",
-    ];
-    let columns = if ui.available_width() >= 520. { 3 } else { 1 };
-    ui.columns(columns, |columns_ui| {
+fn camera_panel(ui: &mut egui::Ui, frontend: &mut Frontend, session: &mut Session) {
+    let selected = &mut frontend.draft.camera;
+    let count = if ui.available_width() >= 520. { 3 } else { 1 };
+    ui.columns(count, |columns| {
         for (index, mode) in Mode::ALL.into_iter().enumerate() {
-            let column_index = if columns == 1 { 0 } else { index };
-            let column = &mut columns_ui[column_index];
-            let active = *selected == mode;
-            let response =
-                choice_row(column, mode.label(), active, 48.).on_hover_text(descriptions[index]);
-            if response.clicked() && *selected != mode {
+            let column = &mut columns[index % count];
+            let photo = design::camera_photo(column, mode);
+            let response = choice_row(column, mode.label(), *selected == mode, 48.);
+            if (photo.clicked() || response.clicked()) && *selected != mode {
                 *selected = mode;
                 session.camera.select(mode);
             }
         }
     });
     ui.add_space(20.);
-    ui.add_space(8.);
-    if ui
-        .add_enabled(
-            session.ready,
-            egui::Button::new(if session.ready {
-                "Adjust camera in scene  ·  F4"
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Reset chase view").clicked() {
+            let car = &frontend.draft.car;
+            let defaults = crate::camera::Tuning::for_car(car);
+            let mut tuning = if frontend.race_started {
+                session.camera.tuning.clone()
             } else {
-                "Available after starting a race"
-            }),
-        )
-        .clicked()
-    {
-        edit_camera(session);
-    }
+                frontend
+                    .views
+                    .get(car)
+                    .cloned()
+                    .unwrap_or_else(|| defaults.clone())
+            };
+            tuning.chase = defaults.chase;
+            frontend.views.insert(car.clone(), tuning.clone());
+            session.camera.configure(tuning);
+            *selected = Mode::Chase;
+            session.camera.select(*selected);
+        }
+        if session.ready && ui.button("Adjust camera   [F4]").clicked() {
+            edit_camera(session);
+        }
+    });
 }
 
 fn energy_page(ui: &mut egui::Ui, frontend: &mut Frontend, online: bool) {
     if !online && frontend.draft.car == "gen26" {
-        ui.checkbox(
-            &mut frontend.draft.engine_only,
-            "Engine only • next offline race",
-        );
+        ui.columns(2, |columns| {
+            for (i, (label, detail, power)) in [
+                ("Hybrid", "390 kW V6   +   350 kW MGU-K", [390., 350.]),
+                ("Engine only", "500 kW V6   Long-ratio gearbox", [500., 0.]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let column = &mut columns[i];
+                if choice_row(column, label, frontend.draft.engine_only == (i == 1), 46.).clicked()
+                {
+                    frontend.draft.engine_only = i == 1;
+                }
+                column.label(detail);
+                design::power_bar(column, power);
+            }
+        });
+        ui.add_space(18.);
         if frontend.draft.engine_only {
-            ui.label("All cars use a 740 kW engine and keep active aero. Battery and ERS controls are off.");
+            ui.label("Active aero stays automatic. The entire grid runs without battery deployment or recovery.");
             return;
         }
     }
-    let aids = &mut frontend.aids;
-    ui.checkbox(&mut aids.auto_drs, "Auto overtake on acceleration");
-    if !online {
-        ui.checkbox(&mut aids.drs_anywhere, "Overtake anywhere")
-            .on_hover_text("Bypass the one-second detection rule. Energy limits still apply.");
-    } else {
-        ui.add_enabled(false, egui::Button::new("Overtake rules set by host"));
-    }
-    ui.add_space(10.);
-    for (mode, key, hint) in [
-        (
-            racecraft_sim::hybrid::DeployMode::Normal,
-            "Auto",
-            "Regen on braking. CLIP trades drive for charge.",
-        ),
-        (
-            racecraft_sim::hybrid::DeployMode::Boost,
-            "F / B",
-            "Uses stored charge. Brake to stop.",
-        ),
-        (
-            racecraft_sim::hybrid::DeployMode::Overtake,
-            "F / B",
-            "Higher speed limit after detection.",
-        ),
-        (
-            racecraft_sim::hybrid::DeployMode::Harvest,
-            "H / D-pad down",
-            "Recharges until full or lap limit.",
-        ),
-    ] {
-        hud::energy_example(ui, mode, key, hint);
-    }
+    let columns = if ui.available_width() > 800. { 2 } else { 1 };
+    ui.columns(columns, |cols| {
+        let ui = &mut cols[0];
+        section(ui, "Energy management");
+        let aids = &mut frontend.aids;
+        design::switch(ui, "Automatic overtake", &mut aids.auto_drs);
+        if !online {
+            design::switch(ui, "Overtake anywhere", &mut aids.drs_anywhere)
+                .on_hover_text("Bypass detection. Energy limits still apply.");
+        } else {
+            ui.label("Overtake rules set by host");
+        }
+        let ui = &mut cols[columns - 1];
+        section(ui, "Deployment modes");
+        for (mode, key, hint) in [
+            (
+                racecraft_sim::hybrid::DeployMode::Normal,
+                "Auto",
+                "Recover energy under braking.",
+            ),
+            (
+                racecraft_sim::hybrid::DeployMode::Boost,
+                "F    or    B",
+                "Uses stored charge. Brake to stop.",
+            ),
+            (
+                racecraft_sim::hybrid::DeployMode::Overtake,
+                "F    or    B",
+                "Higher speed limit after detection.",
+            ),
+            (
+                racecraft_sim::hybrid::DeployMode::Harvest,
+                "H    or    D-pad down",
+                "Recharges until full or lap limit.",
+            ),
+        ] {
+            hud::energy_example(ui, mode, key, hint);
+        }
+    });
 }
 
 fn controls_panel(ui: &mut egui::Ui) {
-    ui.add_space(4.);
-    let bindings = [
-        ["Action", "Keyboard", "Gamepad"],
-        ["Throttle / brake", "W / S", "RT / LT"],
-        ["Steer", "A / D", "Left stick"],
-        ["Look around", "Arrow keys", "Right stick"],
-        ["Look back", "B (hold)", "Right stick back"],
-        ["Shift up / down", "E / Q", "RB / LB"],
-        ["Boost / Overtake", "F", "B"],
-        ["Harvest on / off", "H", "D-pad down"],
-        ["Rewind (solo)", "Z", "Right stick press"],
-        ["Restart (hold 1.5 s)", "T", "Left stick press"],
-        ["Cycle camera", "C (or 1 / 2 / 3)", "Y"],
-        ["Adjust camera", "F4", "-"],
-        ["Pause / resume", "Esc or P", "Start"],
-        ["Recover car", "R", "Back / Select"],
-        ["Mute / unmute", "M", "-"],
+    let driving = [
+        ["Throttle", "W", "RT"],
+        ["Brake", "S", "LT"],
+        ["Steer", "A   D", "Left stick"],
+        ["Shift up", "E", "RB"],
+        ["Shift down", "Q", "LB"],
+        ["Boost or overtake", "F", "B"],
+        ["Harvest", "H", "D-pad down"],
+        ["Rewind", "Z", "Press right stick"],
     ];
-    if ui.available_width() < 720. {
-        egui::Grid::new("controls-grid-compact")
-            .num_columns(2)
-            .spacing([12., 6.])
-            .max_col_width((ui.available_width() * 0.48).max(90.))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Action").strong().color(LABEL));
-                ui.label(RichText::new("Bindings").strong().color(LABEL));
-                ui.end_row();
-                for row in bindings.into_iter().skip(1) {
-                    ui.label(row[0]);
-                    ui.vertical(|ui| {
-                        ui.label(format!("Keyboard  {}", row[1]));
-                        ui.label(format!("Gamepad  {}", row[2]));
-                    });
-                    ui.end_row();
-                }
-            });
-    } else {
-        let cell_width = ((ui.available_width() - 32.) / 3.).max(50.);
-        egui::Grid::new("controls-grid")
-            .num_columns(3)
-            .spacing([12., 6.])
-            .max_col_width(cell_width)
-            .show(ui, |ui| {
-                for (index, row) in bindings.into_iter().enumerate() {
-                    for cell in row {
-                        if index == 0 {
-                            section(ui, cell);
+    let session = [
+        ["Look around", "Arrow keys", "Right stick"],
+        ["Look back", "Hold B", "Right stick back"],
+        ["Change camera", "C   1   2   3", "Y"],
+        ["Adjust camera", "F4", "—"],
+        ["Pause", "Esc   P", "Start"],
+        ["Restart", "Hold T", "Press left stick"],
+        ["Recover car", "R", "Select"],
+        ["Mute", "M", "—"],
+    ];
+    let count = if ui.available_width() >= 920. { 2 } else { 1 };
+    let height = ((ui.available_height() - 90.) / 8.).clamp(32., 54.);
+    ui.columns(count, |cols| {
+        for (i, (name, rows)) in [("Driving", driving), ("Session", session)]
+            .into_iter()
+            .enumerate()
+        {
+            let column = &mut cols[i % count];
+            for (j, row) in std::iter::once([name, "Keyboard", "Gamepad"])
+                .chain(rows)
+                .enumerate()
+            {
+                let header = j == 0;
+                let w = column.available_width();
+                let (r, _) =
+                    column.allocate_exact_size(egui::vec2(w, height), egui::Sense::hover());
+                let p = column.painter_at(r);
+                if !header {
+                    p.rect_filled(
+                        r,
+                        0,
+                        if column.rect_contains_pointer(r) {
+                            HOUSING_EDGE
                         } else {
-                            ui.label(cell);
-                        }
-                    }
-                    ui.end_row();
+                            BACKDROP
+                        },
+                    );
                 }
-            });
-    }
+                for (k, text) in row.into_iter().enumerate() {
+                    let x = r.left() + [12., w * 0.4, w * 0.66][k];
+                    p.text(
+                        egui::pos2(x, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        if header {
+                            text.to_uppercase()
+                        } else {
+                            text.to_owned()
+                        },
+                        design::bold(if w < 450. || header { 14. } else { 16. }),
+                        if header {
+                            LABEL
+                        } else if k == 0 {
+                            Color32::WHITE
+                        } else {
+                            DIM
+                        },
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2323,7 +2315,7 @@ mod tests {
                 .get("settings-content")
                 .is_some_and(|rect| rect.height() > 0.));
         }
-        for tab in [Tab::Track, Tab::Setup, Tab::Benchmark] {
+        for tab in [Tab::Track, Tab::Event, Tab::Setup, Tab::Benchmark] {
             assert!(
                 !nav.contains(&tab),
                 "{} should stay excluded from online navigation",
@@ -2396,7 +2388,7 @@ mod tests {
             .insert(egui::TextStyle::Body, egui::FontId::proportional(17.));
         style
             .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
+            .insert(egui::TextStyle::Button, design::bold(17.));
         context.set_style_of(egui::Theme::Dark, style);
         for width in [180., 260., 320., 440., 657., 900.] {
             context.begin_pass(egui::RawInput::default());

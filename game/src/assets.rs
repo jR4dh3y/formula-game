@@ -123,7 +123,7 @@ pub struct RigPart {
 pub enum RigKind {
     Steering,
     Upright(usize),
-    FrontFlap,
+    ActiveFlap(f32),
     Drs,
 }
 
@@ -268,6 +268,19 @@ pub fn spawn_scene(
 pub fn setup(mut commands: Commands, session: Res<Session>, mut images: ResMut<Assets<Image>>) {
     let sun = session.race.track.sun_direction;
     sky::setup(&mut commands, &mut images, sky::afternoon(sun));
+}
+
+/// Front and rear travel in degrees measured on each exported chassis.
+/// Older asset packs carry a single generic rear angle in car.json.
+pub(crate) fn wing_travel(team: &str) -> [f32; 2] {
+    use std::{collections::HashMap, sync::LazyLock};
+    static DEGREES: LazyLock<HashMap<String, [f32; 2]>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("wing_travel.json")).expect("GEN26 flap travel")
+    });
+    DEGREES
+        .get(team)
+        .unwrap_or(&DEGREES["redbull"])
+        .map(|angle| -angle.to_radians())
 }
 
 /// Resolve the same chassis in the showroom and on the grid. Prefer a
@@ -799,7 +812,18 @@ fn visual_ready(
                     "upright_fr" => Some(RigKind::Upright(1)),
                     "upright_rl" => Some(RigKind::Upright(2)),
                     "upright_rr" => Some(RigKind::Upright(3)),
-                    "front_flap" => Some(RigKind::FrontFlap),
+                    "front_flap" | "drs_flap" if options.car == "gen26" => {
+                        let team = session
+                            .identities
+                            .get(car.entrant)
+                            .and_then(Option::as_ref)
+                            .map_or("redbull", |entry| entry.team.as_str());
+                        let angles = wing_travel(team);
+                        Some(RigKind::ActiveFlap(
+                            angles[usize::from(name.as_str() == "drs_flap")],
+                        ))
+                    }
+                    "front_flap" => Some(RigKind::ActiveFlap(-0.13)),
                     "drs_flap" => Some(RigKind::Drs),
                     _ => None,
                 };
@@ -1251,9 +1275,9 @@ pub fn sync_cars(
                 *transform = hub_transform(pose, car, index, part.rest);
                 continue;
             }
-            RigKind::FrontFlap => {
+            RigKind::ActiveFlap(angle) => {
                 let car = &session.race.entrants[part.entrant].car;
-                Quat::from_rotation_x(-0.13 * car.active_aero.position as f32)
+                Quat::from_rotation_x(angle * car.active_aero.position as f32)
             }
             // Every car's flap follows its own simulated DRS actuator.
             RigKind::Drs => Quat::from_rotation_x(
@@ -1370,9 +1394,7 @@ pub fn load_race(options: &Options) -> Result<Race, String> {
     let mut spec = CarSpec::for_era(&options.car, &geometry)
         .ok_or_else(|| format!("unknown car {}", options.car))?;
     if options.engine_only && options.host.is_none() && options.join.is_none() {
-        if let Some(hybrid) = spec.hybrid.take() {
-            spec.engine.max_power += hybrid.mguk_power;
-        }
+        spec.use_engine_only();
     }
     let field_spec = Arc::new(spec);
     let seed = if options.benchmark.is_some()
@@ -1495,7 +1517,7 @@ mod rig_tests {
             for e in &race.entrants {
                 assert_eq!(
                     e.car.spec.engine.max_power,
-                    if engine_only { 740_000. } else { 390_000. }
+                    if engine_only { 500_000. } else { 390_000. }
                 );
                 assert_eq!(e.car.spec.hybrid.is_none(), engine_only);
                 assert!(e.car.spec.aero.active.is_some());
