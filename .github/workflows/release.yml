@@ -33,7 +33,7 @@ jobs:
         run: |
           pacman -Sy --noconfirm archlinux-keyring
           pacman -Syu --noconfirm --needed \
-            alsa-lib alsa-plugins binutils cmake curl git gnupg libx11 libxcb \
+            alsa-lib alsa-plugins libpulse binutils cmake curl git gnupg libx11 libxcb \
             libxcursor libxext libxfixes libxi libxinerama libxkbcommon \
             libxkbcommon-x11 libxrandr libxrender nodejs pkgconf python rustup \
             squashfs-tools systemd-libs unzip vulkan-headers vulkan-icd-loader \
