@@ -1161,6 +1161,31 @@ mod tests {
     }
 
     #[test]
+    fn engine_only_pulls_through_eighth_without_riding_the_limiter() {
+        let track = oval_track();
+        let mut spec = CarSpec::gen26(test_wheels(), 5.4, 1.9);
+        spec.use_engine_only();
+        let spec = Arc::new(spec);
+        for wing in [5., 0., 10.] {
+            let mut car = car_on(&track);
+            car.spec = spec.clone();
+            car.active_aero.allowed = true;
+            car.setup.front_wing = wing;
+            car.setup.rear_wing = wing;
+            let (times, top) = launch(&mut car, &[180., 220., 260., 300., 320.], 45.);
+            let rpm = car.powertrain.rpm;
+            eprintln!("wing {wing}: {times:?} top {top} km/h, {rpm} rpm");
+            if wing == 5. {
+                assert!((10.0..12.0).contains(&times[3]));
+                assert!((335.0..355.0).contains(&top));
+                assert!(times.windows(2).all(|pair| pair[1] - pair[0] > 1.));
+            }
+            assert_eq!(car.powertrain.gear, 8);
+            assert!(rpm < spec.engine.rev_limit * 0.98);
+        }
+    }
+
+    #[test]
     fn automatic_gears_blip_down_under_braking() {
         let track = oval_track();
         let mut car = car_on(&track);

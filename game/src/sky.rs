@@ -46,7 +46,7 @@ impl Weather {
     fn brightness(self) -> f32 {
         match self {
             Self::Clear => 12_000.,
-            Self::Storm => 2_350.,
+            Self::Storm => 4_250.,
         }
     }
 }
@@ -358,7 +358,11 @@ pub fn update(
         // Ambient light also lights reflections, so it stays low: a strong
         // flat fill puts a white sheen on every glossy panel and turns dark
         // carbon light grey and Ferrari red pink.
-        Weather::Storm => (9_000. + flash * 18_000., 650., Color::srgb(0.72, 0.79, 1.)),
+        Weather::Storm => (
+            21_000. + flash * 24_000.,
+            1_850.,
+            Color::srgb(0.81, 0.87, 1.),
+        ),
     };
     for mut light in &mut sun {
         light.illuminance = illuminance;
@@ -368,7 +372,7 @@ pub fn update(
         // A brighter storm exposure pushes saturated paint into the
         // tonemapper's shoulder, where Ferrari red turns pink.
         exposure.ev100 = if weather == Weather::Storm {
-            11.9
+            11.65
         } else {
             12.6
         };

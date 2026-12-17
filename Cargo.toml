@@ -6,7 +6,7 @@ exclude = ["archive/custom-engine"]
 [workspace.package]
 license = "GPL-3.0-or-later"
 edition = "2021"
-version = "2.0.0"
+version = "2.1.0"
 
 [profile.dev]
 opt-level = 1

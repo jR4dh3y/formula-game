@@ -89,6 +89,74 @@ pub struct CollisionWorld {
 
 const MAGIC: &[u8; 4] = b"F1CL";
 
+/// A road strip is exported as ABC, CBD with AB and CD spanning the track.
+/// If the banking changes between those sections, the diagonal BC becomes
+/// a ridge. Split across the width to approximate the ruled surface between
+/// the two edges. The renderer uses the same rule as the tyre probes.
+pub fn asphalt_strips([a, b, c, next_c, next_b, d]: [DVec3; 6]) -> usize {
+    if c != next_c || b != next_b {
+        return 1;
+    }
+    let across = b - a;
+    let along = c - a;
+    let normal = across.cross(along);
+    // Restrict reconstruction to wide, regular road ribbons. Keep shoulders,
+    // seams between unrelated triangles and degenerate geometry unchanged.
+    if across.length_squared() < 36.
+        || across.dot(d - c) < 0.8 * across.length_squared()
+        || along.dot(d - b) <= 0.
+        || normal.y.abs() < 0.8 * across.length() * along.length()
+    {
+        return 1;
+    }
+    // The diagonal's midpoint error is a quarter of the out-of-plane
+    // displacement. Aim for at most 3 mm per strip.
+    let twist = normal.dot(d - a).abs() / normal.y.abs();
+    (twist / 0.012).ceil().clamp(1., 24.) as usize
+}
+
+fn refine_asphalt(input: Vec<Triangle>) -> Vec<Triangle> {
+    let mut result = Vec::with_capacity(input.len());
+    let mut iter = input.into_iter().peekable();
+    while let Some(tri) = iter.next() {
+        let Triangle { a, b, c, surface } = tri;
+        let Some(next) = iter
+            .peek()
+            .filter(|n| surface == Surface::Asphalt && n.surface == surface)
+        else {
+            result.push(tri);
+            continue;
+        };
+        let d = next.c;
+        let count = asphalt_strips([a, b, c, next.a, next.b, d]);
+        if count == 1 {
+            result.push(tri);
+            continue;
+        }
+        iter.next();
+        let (mut left, mut end) = (a, c);
+        for i in 1..=count {
+            let t = i as f64 / count as f64;
+            let right = a.lerp(b, t);
+            let far = c.lerp(d, t);
+            result.push(Triangle {
+                a: left,
+                b: right,
+                c: end,
+                surface,
+            });
+            result.push(Triangle {
+                a: end,
+                b: right,
+                c: far,
+                surface,
+            });
+            (left, end) = (right, far);
+        }
+    }
+    result
+}
+
 impl CollisionWorld {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader { bytes, offset: 0 };
@@ -128,7 +196,7 @@ impl CollisionWorld {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self::new(triangles, walls))
+        Ok(Self::new(refine_asphalt(triangles), walls))
     }
 
     fn new(triangles: Vec<Triangle>, walls: Vec<Wall>) -> Self {
@@ -319,6 +387,77 @@ mod tests {
         assert_eq!(hit.surface, Surface::Kerb);
         assert!(hit.normal.y > 0.0);
         assert!(world.ground(DVec3::new(9.0, 20.0, 9.0)).is_none());
+    }
+
+    #[test]
+    fn changing_camber_does_not_put_a_ridge_across_the_road() {
+        // 24 cm change in crossfall over four metres, like Spa's chicane.
+        let a = DVec3::ZERO;
+        let b = DVec3::X * 12.;
+        let c = DVec3::Z * 4.;
+        let d = b + c + DVec3::Y * 0.24;
+        let patch = |surface| {
+            refine_asphalt(vec![
+                Triangle { a, b, c, surface },
+                Triangle {
+                    a: c,
+                    b,
+                    c: d,
+                    surface,
+                },
+            ])
+        };
+        assert_eq!(patch(Surface::Kerb).len(), 2);
+        let world = CollisionWorld::new(patch(Surface::Asphalt), vec![]);
+        for i in 0..=80 {
+            for x in [1., 5.2, 6.8, 11.] {
+                let z = i as f64 / 20.;
+                let hit = world.ground(DVec3::new(x, 1., z)).unwrap();
+                let expected = 0.24 * (x / 12.) * (z / 4.);
+                assert!((hit.height - expected).abs() < 0.0031);
+                assert_eq!(hit.surface, Surface::Asphalt);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the converted Spa track in F1_ASSETS"]
+    fn spa_banking_is_smooth_under_both_front_tyres() {
+        let root = std::env::var("F1_ASSETS").unwrap();
+        let path = std::path::Path::new(&root).join("tracks/spa/collision.bin");
+        let world = CollisionWorld::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        // Surveyed left and right edges of La Source and the Bus Stop.
+        for [a, b, c, d] in [
+            [
+                [2145.70, -329.186],
+                [2145.70, -317.186],
+                [2149.38, -329.186],
+                [2149.38, -317.186],
+            ],
+            [
+                [1635.02, -356.877],
+                [1625.40, -364.043],
+                [1633.08, -354.26],
+                [1623.45, -361.425],
+            ],
+        ] {
+            let point = |[x, z]: [f64; 2]| DVec3::new(x, 60., z);
+            for offset in [-0.775, 0.775] {
+                let t = 0.5 + offset / 12.;
+                let start = point(a).lerp(point(b), t);
+                let end = point(c).lerp(point(d), t);
+                let height = |p| world.ground(p).unwrap().height;
+                let peak = (1..100)
+                    .map(|i| {
+                        let u = i as f64 / 100.;
+                        (height(start.lerp(end, u)) - ((1. - u) * height(start) + u * height(end)))
+                            .abs()
+                    })
+                    .fold(0., f64::max);
+                eprintln!("at {start:?} peak error {peak:.5} m");
+                assert!(peak < 0.0035);
+            }
+        }
     }
 
     #[test]

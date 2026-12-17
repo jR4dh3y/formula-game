@@ -8,7 +8,7 @@ pub(super) struct Comparison {
 impl Comparison {
     pub(super) fn begin(menu: &Frontend) -> Self {
         Self {
-            original: (menu.graphics, menu.video),
+            original: (menu.graphics, selected_video(menu)),
         }
     }
 }
@@ -279,8 +279,10 @@ pub(super) struct Preview {
     pub(super) baseline: Option<Video>,
     row: usize,
     previous_quality: Quality,
+    pending: Option<(Video, std::time::Instant)>,
+    pub(super) settling: u8,
     dragging_split: bool,
-    split: f32,
+    pub(super) split: f32,
     zoom: f32,
     center: egui::Pos2,
 }
@@ -295,6 +297,8 @@ impl Default for Preview {
             baseline: None,
             row: 1,
             previous_quality: Quality::default(),
+            pending: None,
+            settling: 0,
             dragging_split: false,
             split: 0.5,
             zoom: 1.,
@@ -303,10 +307,18 @@ impl Default for Preview {
     }
 }
 impl Preview {
+    pub(super) fn can_compare(&self) -> bool {
+        self.baseline.is_some() && self.pending.is_none() && self.settling == 0
+    }
+
     fn select(&mut self, index: usize) {
         if self.row != index {
             self.row = index;
-            self.baseline = None;
+            // Keep the last complete frame when a second row is adjusted
+            // before the first change has rendered.
+            if self.pending.is_none() && self.settling == 0 {
+                self.baseline = None;
+            }
             self.split = 0.5;
         }
     }
@@ -326,6 +338,32 @@ impl Preview {
     }
 }
 
+fn selected_video(menu: &Frontend) -> Video {
+    menu.preview.pending.map_or(menu.video, |(v, _)| v)
+}
+
+impl Preview {
+    pub(super) fn cancel(&mut self) {
+        self.baseline = None;
+        self.pending = None;
+        self.settling = 0;
+    }
+}
+
+// Coalesce fast clicks before touching texture assets and GPU pipelines.
+// Leaving the inspector or launching a race commits the final choice immediately.
+pub(super) fn flush(menu: &mut Frontend, force: bool) {
+    if let Some((video, at)) = menu.preview.pending {
+        if force || at.elapsed() >= std::time::Duration::from_millis(250) {
+            menu.preview.pending = None;
+            if menu.video != video {
+                apply(menu, video);
+                menu.preview.settling = 4;
+            }
+        }
+    }
+}
+
 fn apply(menu: &mut Frontend, video: Video) {
     menu.video = video;
     if let Some(p) = video.preset() {
@@ -335,7 +373,7 @@ fn apply(menu: &mut Frontend, video: Video) {
 
 fn choices(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
     let row = &ROWS[index];
-    let video = menu.video;
+    let video = selected_video(menu);
     let disabled = row.disabled(video);
     ui.add_enabled_ui(disabled.is_none(), |ui| {
         let combo = egui::ComboBox::from_id_salt(("video", index))
@@ -350,7 +388,7 @@ fn choices(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
 
 fn values(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
     let row = &ROWS[index];
-    let video = menu.video;
+    let video = selected_video(menu);
     let current = row.label(video);
     for (name, value) in (row.choices)(video) {
         let unavailable = row.field == "shadow_filter"
@@ -360,11 +398,7 @@ fn values(ui: &mut egui::Ui, menu: &mut Frontend, index: usize) {
         let button =
             egui::Button::selectable(selected, if unavailable { "Temporal (TAA)" } else { name });
         if ui.add_enabled(!unavailable, button).clicked() {
-            if menu.preview.baseline.is_none() || index != menu.preview.row {
-                menu.preview.previous_quality = menu.graphics;
-            }
-            menu.preview.change(index, video, value);
-            apply(menu, value);
+            choose(menu, index, value);
         }
     }
 }
@@ -378,6 +412,7 @@ fn zoom(ui: &mut egui::Ui, p: &mut Preview) {
 }
 
 fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
+    let video = selected_video(menu);
     let p = &mut menu.preview;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0, WELL);
@@ -392,7 +427,10 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
         return;
     };
     let drag = ui.interact(rect, ui.id().with("scene"), egui::Sense::click_and_drag());
-    let compare = p.baseline.is_some();
+    let busy = p.pending.is_some() || p.settling > 0;
+    let compare = p.can_compare();
+    #[cfg(test)]
+    menu.widgets.insert("comparison", rect);
     let handle_x = rect.left() + rect.width() * p.split;
     let near = |at: egui::Pos2| (at.x - handle_x).abs() < 22.;
     if drag.drag_started() || drag.clicked() {
@@ -428,7 +466,11 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
             egui::pos2(x(uv.max.x), uv.max.y),
         )
     };
-    painter.image(ids[p.live], rect, crop(p.live_aspect), Color32::WHITE);
+    if busy && p.baseline.is_some() {
+        painter.image(ids[1 - p.live], rect, crop(p.frozen_aspect), Color32::WHITE);
+    } else {
+        painter.image(ids[p.live], rect, crop(p.live_aspect), Color32::WHITE);
+    }
     let row = &ROWS[p.row];
     let badge = |anchor, align, text: &str| {
         let galley =
@@ -437,7 +479,13 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
         painter.rect_filled(label, 2, Color32::from_black_alpha(218));
         painter.galley(label.min + egui::vec2(10., 5.), galley, Color32::WHITE);
     };
-    if let Some(old) = p.baseline {
+    if busy {
+        badge(
+            rect.right_top() + egui::vec2(-9., 9.),
+            egui::Align2::RIGHT_TOP,
+            "Updating preview",
+        );
+    } else if let Some(old) = p.baseline {
         let x = rect.left() + rect.width() * p.split;
         let mut left = rect;
         left.max.x = x;
@@ -448,131 +496,206 @@ fn scene(ui: &mut egui::Ui, rect: egui::Rect, menu: &mut Frontend) {
             Color32::WHITE,
         );
         painter.vline(x, rect.y_range(), egui::Stroke::new(2., Color32::WHITE));
-        badge(
-            egui::pos2(x, rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            "‹  ›",
+        let inset = 21_f32.min(rect.width() * 0.5);
+        let handle = egui::pos2(
+            x.clamp(rect.left() + inset, rect.right() - inset),
+            rect.center().y,
         );
+        painter.circle_filled(handle, 19., Color32::from_black_alpha(220));
+        for dir in [-1., 1.] {
+            design::chevron(
+                &painter,
+                handle + egui::vec2(dir * 7., 0.),
+                dir,
+                Color32::WHITE,
+            );
+        }
         badge(
             rect.left_top() + egui::vec2(9., 9.),
             egui::Align2::LEFT_TOP,
-            row.label(old),
+            &format!("Before   {}", row.label(old)),
+        );
+        badge(
+            rect.right_top() + egui::vec2(-9., 9.),
+            egui::Align2::RIGHT_TOP,
+            &format!("After   {}", row.label(video)),
         );
     }
-    badge(
-        rect.right_top() + egui::vec2(-9., 9.),
-        egui::Align2::RIGHT_TOP,
-        row.label(menu.video),
-    );
 }
 
-fn controls(ui: &mut egui::Ui, menu: &mut Frontend, groups: &[Group]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        for &group in groups {
-            if ui
-                .selectable_label(ROWS[menu.preview.row].group == group, group.name())
-                .clicked()
-            {
-                menu.preview
-                    .select(ROWS.iter().position(|r| r.group == group).unwrap());
-            }
+// The entire row is usable: select its label for comparison or step either way.
+fn stepper(ui: &mut egui::Ui, menu: &mut Frontend, index: usize, height: f32) {
+    let row = &ROWS[index];
+    let video = selected_video(menu);
+    let active = menu.preview.row == index;
+    let disabled = row.disabled(video);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let color = if disabled.is_some() {
+        LABEL
+    } else {
+        Color32::WHITE
+    };
+    let hover = ui.rect_contains_pointer(rect) && disabled.is_none();
+    p.rect_filled(
+        rect,
+        1,
+        if hover {
+            Color32::from_rgb(55, 76, 104)
+        } else if active {
+            HOUSING_EDGE
+        } else {
+            BACKDROP
+        },
+    );
+    let value_w = (width * 0.47).clamp(130., 172.);
+    let mut label = rect;
+    label.max.x -= value_w;
+    let font = design::bold(if width < 335. { 14. } else { 16. });
+    p.text(
+        label.left_center() + egui::vec2(10., 0.),
+        egui::Align2::LEFT_CENTER,
+        row.title,
+        font.clone(),
+        if active { color } else { DIM },
+    );
+    if ui
+        .interact(
+            label,
+            ui.id().with(("preview", index)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        menu.preview.select(index);
+    }
+    let centre = rect.right_center() - egui::vec2(value_w * 0.5, 0.);
+    if let Some(reason) = disabled {
+        p.text(
+            centre,
+            egui::Align2::CENTER_CENTER,
+            reason,
+            design::bold(13.),
+            LABEL,
+        );
+        return;
+    }
+    let current = row.label(video);
+    p.text(centre, egui::Align2::CENTER_CENTER, current, font, color);
+    for dir in [-1, 1] {
+        let arrow = centre + egui::vec2(dir as f32 * (value_w * 0.5 - 15.), 0.);
+        let area = egui::Rect::from_center_size(arrow, egui::vec2(30., height));
+        let response = ui.interact(
+            area,
+            ui.id().with(("step", index, dir)),
+            egui::Sense::click(),
+        );
+        #[cfg(test)]
+        if row.field == "exposure" && dir > 0 {
+            menu.widgets.insert("exposure-next", area);
         }
-    });
-    ui.add_space(5.);
-    let group = ROWS[menu.preview.row].group;
-    for (index, row) in ROWS.iter().enumerate().filter(|(_, r)| r.group == group) {
-        let active = index == menu.preview.row;
-        let response = egui::Frame::new()
-            .inner_margin(6)
-            .fill(if active { HOUSING_EDGE } else { BACKDROP })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let width = ui.available_width();
-                let layout = if width < 332. {
-                    egui::Layout::top_down(egui::Align::Min)
-                } else {
-                    egui::Layout::left_to_right(egui::Align::Center)
-                };
-                ui.allocate_ui_with_layout(egui::vec2(width, 32.), layout, |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
-                    let label_width = if width < 332. {
-                        width
-                    } else {
-                        (width * 0.47).max(width - 237.)
-                    };
-                    let (label, response) =
-                        ui.allocate_exact_size(egui::vec2(label_width, 32.), egui::Sense::click());
-                    ui.painter().text(
-                        label.left_center() + egui::vec2(7., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        row.title,
-                        egui::FontId::proportional(16.),
-                        if active { Color32::WHITE } else { DIM },
-                    );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        menu.preview.select(index);
-                    }
-                    choices(ui, menu, index);
+        if response.hovered() || response.has_focus() {
+            p.rect_filled(area, 0, RED);
+        }
+        design::chevron(&p, arrow, dir as f32, Color32::WHITE);
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            let mut choices = (row.choices)(video);
+            choices.retain(|(_, value)| {
+                row.field != "shadow_filter"
+                    || value.shadow_filter != ShadowFilter::Temporal
+                    || video.anti_alias == AntiAlias::Taa
+            });
+            let count = choices.len() as i32;
+            let next = choices
+                .iter()
+                .position(|(n, _)| *n == current)
+                .map_or(if dir > 0 { 0 } else { count - 1 }, |i| {
+                    (i as i32 + dir).rem_euclid(count)
                 });
-            })
-            .response;
-        if active {
-            ui.painter().vline(
-                response.rect.left() + 1.5,
-                response.rect.y_range(),
-                egui::Stroke::new(3., RED),
-            );
+            choose(menu, index, choices[next as usize].1);
         }
     }
+}
+
+fn choose(menu: &mut Frontend, index: usize, value: Video) {
+    if menu.preview.baseline.is_none() || (index != menu.preview.row && menu.preview.can_compare())
+    {
+        menu.preview.previous_quality = menu.graphics;
+    }
+    let previous = selected_video(menu);
+    if value == previous {
+        return;
+    }
+    // Mip selection belongs to the next race. A wipe between two identical
+    // images here would promise a comparison the current scene cannot show.
+    if ROWS[index].field == "texture" {
+        menu.preview.select(index);
+        menu.preview.baseline = None;
+    } else {
+        menu.preview.change(index, menu.video, value);
+    }
+    menu.preview.pending = (value != menu.video).then(|| (value, std::time::Instant::now()));
 }
 
 fn inspector(ui: &mut egui::Ui, menu: &mut Frontend, enabled: bool) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        ui.strong(ROWS[menu.preview.row].title);
-        ui.add_space(8.);
-        zoom(ui, &mut menu.preview);
-    });
-    ui.add_space(5.);
-    let width = ui.available_width();
+    let width = ui
+        .available_width()
+        .min((ui.available_height() - 92.).max(180.) * menu.preview.aspect);
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(width, width / menu.preview.aspect),
         egui::Sense::hover(),
     );
     scene(ui, rect, menu);
-    ui.add_space(4.);
-    let index = menu.preview.row;
-    if ROWS[index].disabled(menu.video).is_none() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            ui.spacing_mut().button_padding = egui::vec2(9., 5.);
-            values(ui, menu, index);
-        });
-        ui.add_space(5.);
-    }
-
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        zoom(ui, &mut menu.preview);
         if ui
             .add_enabled(
                 enabled && menu.preview.ids.is_some(),
-                egui::Button::new("Compare on track").fill(RED),
+                egui::Button::new("Full screen"),
             )
             .clicked()
         {
             menu.compare = Some(Comparison::begin(menu));
         }
-        if let Some(old) = menu.preview.baseline {
-            if ui.button("Undo").clicked() {
+        let old = menu.preview.baseline;
+        if ui
+            .add_enabled(old.is_some(), egui::Button::new("Undo"))
+            .clicked()
+        {
+            if let Some(old) = old {
                 menu.graphics = menu.preview.previous_quality;
                 apply(menu, old);
-                menu.preview.baseline = None;
+                menu.preview.cancel();
             }
         }
     });
+    ui.label(if ROWS[menu.preview.row].field == "texture" {
+        "Texture detail takes effect at race start."
+    } else if menu.preview.baseline.is_some() {
+        "Drag the divider to compare."
+    } else {
+        "Change a setting to compare."
+    });
+}
+
+fn settings(ui: &mut egui::Ui, menu: &mut Frontend, groups: &[Group], height: f32) {
+    for group in groups {
+        section(ui, group.name());
+        for (i, _) in ROWS
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, r)| r.group == *group)
+        {
+            stepper(ui, menu, i, height);
+        }
+    }
 }
 
 pub(super) fn panel(
@@ -581,7 +704,8 @@ pub(super) fn panel(
     session: &mut Session,
     multiplayer: bool,
 ) {
-    let groups: &[Group] = if menu.tab == Tab::Effects {
+    let effects = menu.tab == Tab::Effects;
+    let groups: &[Group] = if effects {
         &Group::EFFECTS
     } else {
         &Group::GRAPHICS
@@ -590,31 +714,72 @@ pub(super) fn panel(
         menu.preview
             .select(ROWS.iter().position(|r| r.group == groups[0]).unwrap());
     }
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(12., 4.);
-        ui.spacing_mut().button_padding = egui::vec2(10., 6.);
-        if ui.available_width() >= 752. {
-            ui.columns(2, |columns| {
-                controls(&mut columns[1], menu, groups);
-                inspector(&mut columns[0], menu, !multiplayer);
-            });
-        } else {
-            inspector(ui, menu, !multiplayer);
-            ui.add_space(6.);
-            controls(ui, menu, groups);
-        }
-        ui.add_space(8.);
-        ui.separator();
+    ui.spacing_mut().item_spacing = egui::vec2(12., 3.);
+    ui.spacing_mut().button_padding = egui::vec2(10., 5.);
+    let width = ui.available_width();
+    // Lens and colour have twelve rows plus a reset action.
+    let h = if effects {
+        ((ui.available_height() - 144.) / 12.).clamp(25., 44.)
+    } else {
+        ((ui.available_height() - 151.) / 11.).clamp(27., 44.)
+    };
+    if !effects {
         ui.horizontal_wrapped(|ui| {
-            if menu.tab == Tab::Graphics {
-                ui.checkbox(&mut menu.vsync, "VSync");
-                ui.checkbox(&mut session.show_performance, "Show FPS  ·  F3");
-            } else if ui.button("Reset image effects").clicked() {
-                reset_image_effects(&mut menu.video);
-                menu.preview.baseline = None;
+            section(ui, "Quality");
+            values(ui, menu, 0);
+            if selected_video(menu).preset().is_none() && ui.available_width() > 85. {
+                ui.colored_label(DIM, "Custom");
             }
         });
-    });
+        ui.add_space(7.);
+    }
+    let list_width = if width >= 1040. {
+        (width * 0.56).max(626.)
+    } else {
+        width
+    };
+    let mut controls = |ui: &mut egui::Ui, menu: &mut Frontend| {
+        if effects {
+            settings(ui, menu, groups, h);
+            if ui.button("Reset image effects").clicked() {
+                let mut value = selected_video(menu);
+                reset_image_effects(&mut value);
+                choose(menu, menu.preview.row, value);
+            }
+        } else {
+            let count = if ui.available_width() >= 595. { 2 } else { 1 };
+            ui.columns(count, |cols| {
+                settings(&mut cols[0], menu, &[Group::Image, Group::Track], h);
+                let other = &mut cols[count - 1];
+                settings(other, menu, &[Group::Shadows], h);
+                section(other, "Display");
+                design::switch(other, "VSync", &mut menu.vsync);
+                design::switch(other, "Show FPS", &mut session.show_performance)
+                    .on_hover_text("F3");
+            });
+        }
+    };
+
+    let available_height = ui.available_height();
+    if width >= 1040. {
+        let list_width = if effects { width * 0.37 } else { list_width };
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_width, available_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| controls(ui, menu),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), available_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| inspector(ui, menu, !multiplayer),
+            );
+        });
+    } else {
+        controls(ui, menu);
+        ui.add_space(10.);
+        inspector(ui, menu, !multiplayer);
+    }
 }
 
 pub(super) fn show(ui: &mut egui::Ui, menu: &mut Frontend) {
@@ -667,6 +832,48 @@ pub(super) fn show(ui: &mut egui::Ui, menu: &mut Frontend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_changes_commit_only_the_last_choice() {
+        let mut menu = Frontend::new(&Options::parse(std::iter::empty()).unwrap());
+        menu.video = Quality::High.video();
+        menu.preview.ids = Some([egui::TextureId::User(1), egui::TextureId::User(2)]);
+        choose(&mut menu, 0, Quality::Low.video());
+        choose(&mut menu, 0, Quality::Medium.video());
+        assert_eq!(menu.video, Quality::High.video());
+        assert_eq!(selected_video(&menu), Quality::Medium.video());
+        flush(&mut menu, true);
+        assert_eq!(menu.video, Quality::Medium.video());
+        assert_eq!(menu.preview.baseline, Some(Quality::High.video()));
+    }
+
+    #[test]
+    fn quick_changes_across_rows_keep_the_last_complete_frame() {
+        let mut menu = Frontend::new(&Options::parse(std::iter::empty()).unwrap());
+        menu.video = Quality::High.video();
+        let original = menu.video;
+        menu.preview.ids = Some([egui::TextureId::User(1), egui::TextureId::User(2)]);
+        choose(
+            &mut menu,
+            1,
+            Video {
+                anti_alias: AntiAlias::Fxaa,
+                ..original
+            },
+        );
+        let staged = selected_video(&menu);
+        choose(
+            &mut menu,
+            2,
+            Video {
+                sharpening: 0.4,
+                ..staged
+            },
+        );
+        assert_eq!(menu.preview.live, 1);
+        assert_eq!(menu.preview.baseline, Some(original));
+        assert_eq!(menu.video, original);
+    }
 
     #[test]
     fn each_choice_round_trips_and_only_the_preset_changes_multiple_fields() {

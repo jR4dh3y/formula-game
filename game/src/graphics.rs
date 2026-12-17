@@ -425,6 +425,7 @@ pub fn apply(
     mut commands: Commands,
     server: Res<AssetServer>,
     frontend: Res<crate::menu::Frontend>,
+    session: Res<crate::Session>,
     mut applied: Local<Option<(Video, bool, bool)>>,
     mut windows: Query<&mut Window>,
     cameras: Query<Entity, (With<Camera3d>, With<bevy_egui::PrimaryEguiContext>)>,
@@ -433,7 +434,14 @@ pub fn apply(
     mut textures: ResMut<crate::textures::TextureDetail>,
     mut ai_lod: ResMut<crate::assets::OpponentLodDistance>,
 ) {
-    let video = frontend.video;
+    // Texture resolution is baked into each imported mesh's images. Keep the
+    // existing scene intact while editing, then refresh once at race load.
+    let mut video = frontend.video;
+    if let Some((previous, _, _)) = *applied {
+        if session.screen != crate::menu::Screen::Loading {
+            video.texture = previous.texture;
+        }
+    }
     let storm = frontend.draft.weather == crate::sky::Weather::Storm;
     let current = Some((video, frontend.vsync, storm));
     if *applied == current || cameras.is_empty() {
@@ -452,6 +460,27 @@ pub fn apply(
     if applied.is_some_and(|(previous, _, overcast)| previous == video && overcast == storm) {
         *applied = current;
         return;
+    }
+    // Colour grading only changes uniforms. Preserve shadow maps, prepasses
+    // and the existing temporal history when adjusting the image.
+    if let Some((previous, _, overcast)) = *applied {
+        let graded = Video {
+            exposure: video.exposure,
+            saturation: video.saturation,
+            contrast: video.contrast,
+            temperature: video.temperature,
+            tonemapping: video.tonemapping,
+            ..previous
+        };
+        if graded == video && overcast == storm {
+            for camera in &cameras {
+                commands
+                    .entity(camera)
+                    .insert((video.tonemapping.component(), video.color_grading()));
+            }
+            *applied = current;
+            return;
+        }
     }
     let texture_changed = applied
         .as_ref()
@@ -638,7 +667,13 @@ const ENVIRONMENT_SETTLE_FRAMES: u32 = 3;
 /// Consecutive rendered frames with no pipeline still compiling, shared from
 /// the render world.
 #[derive(Resource, Clone, Default)]
-struct PipelinesSettled(std::sync::Arc<std::sync::atomic::AtomicU32>);
+pub(crate) struct PipelinesSettled(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl PipelinesSettled {
+    pub(crate) fn ready(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) > ENVIRONMENT_SETTLE_FRAMES
+    }
+}
 
 /// Filter the selected sky into diffuse/specular lighting until pipelines settle,
 /// then keep the generated textures. Weather or sky-quality changes regenerate it.
@@ -704,8 +739,7 @@ fn freeze_sky_lighting(
         return;
     }
     *generated_frames += 1;
-    let ready = settled.0.load(std::sync::atomic::Ordering::Relaxed);
-    if *generated_frames <= ENVIRONMENT_SETTLE_FRAMES || ready <= ENVIRONMENT_SETTLE_FRAMES {
+    if *generated_frames <= ENVIRONMENT_SETTLE_FRAMES || !settled.ready() {
         return;
     }
     for (entity, source, baked, warmup) in &probes {

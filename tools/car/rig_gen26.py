@@ -951,7 +951,7 @@ def suspension():
         target.data.foreach_set("co", displaced.ravel())
 
 
-def controls():
+def controls(front_angle, rear_angle):
     # Editable Blender preview. Only neutral transforms are exported to GLB.
     ctrl = bpy.data.objects.new("Rig controls", None)
     bpy.context.scene.collection.objects.link(ctrl)
@@ -993,7 +993,7 @@ def controls():
                     f"atan2(sin(steer),cos(steer)-({np.copysign(0.775, part.location.x)}/3.4)*sin(steer))",
                 )
     bind(bpy.data.objects["steering_wheel"], "rotation_euler", 1, "steer", "steer*6")
-    for name, angle in [("drs_flap", -0.25), ("front_flap", -0.13)]:
+    for name, angle in [("drs_flap", rear_angle), ("front_flap", front_angle)]:
         if name in bpy.data.objects:
             bind(bpy.data.objects[name], "rotation_euler", 0, "aero", f"{angle}*aero")
     keys = bpy.data.objects["driver"].data.shape_keys.key_blocks
@@ -1120,7 +1120,10 @@ def build(source, out, library):
         verify_export(out / (file + ".glb"), meta)
         if file == "car":
             bpy.context.preferences.filepaths.save_version = 0
-            controls()
+            travel = json.loads((Path(__file__).resolve().parents[2] / "game/src/wing_travel.json").read_text())
+            front, rear = -np.radians(travel[source.name])
+            meta["drs"]["open_angle"] = float(rear)
+            controls(front, rear)
             bpy.ops.file.pack_all()
             bpy.ops.wm.save_as_mainfile(
                 filepath=str(library / (source.name + ".blend")), compress=True
